@@ -23,36 +23,59 @@ public final class TrainLegGlobal {
     private TrainLegGlobal() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 4 || args.length > 7) {
+        if (args.length < 4) {
             throw new IllegalArgumentException(
                     "Usage: TrainLegGlobal <global.xlsx> <longtable.csv> <output.xlsx>"
-                            + " <calcType> [sampleInterval_s; default 1] [--study-conf <path>]");
+                            + " <calcType> [sampleInterval_s; default 1] [--study-conf <path>]"
+                            + " [--profile-prefix <prefix>]");
         }
         int index = 4;
         double sampleInterval = 1.0;
-        if (index < args.length && !"--study-conf".equals(args[index])) {
+        if (index < args.length && !args[index].startsWith("--")) {
             sampleInterval = Double.parseDouble(args[index++]);
         }
-        Map<String, List<TrainGlobal.Leg>> plan = null;
-        if (index < args.length) {
-            if (args.length - index != 2 || !"--study-conf".equals(args[index])) {
-                throw new IllegalArgumentException("Expected --study-conf <path>");
+        Path studyConf = null;
+        String profilePrefix = null;
+        while (index < args.length) {
+            String option = args[index++];
+            if (index >= args.length) {
+                throw new IllegalArgumentException("Missing value for " + option);
             }
-            Path conf = Path.of(args[index + 1]).toAbsolutePath().normalize();
+            String value = args[index++];
+            switch (option) {
+                case "--study-conf" -> {
+                    if (studyConf != null) throw new IllegalArgumentException("Duplicate " + option);
+                    studyConf = Path.of(value).toAbsolutePath().normalize();
+                }
+                case "--profile-prefix" -> {
+                    if (profilePrefix != null || value.isBlank()) {
+                        throw new IllegalArgumentException("Supply one nonblank profile prefix");
+                    }
+                    profilePrefix = value.strip();
+                }
+                default -> throw new IllegalArgumentException("Unknown option: " + option);
+            }
+        }
+        if (profilePrefix != null && studyConf == null) {
+            throw new IllegalArgumentException("--profile-prefix requires --study-conf");
+        }
+        Map<String, List<TrainGlobal.Leg>> plan = null;
+        if (studyConf != null) {
+            Path conf = studyConf;
             var config = ConfigFactory.parseFile(conf.toFile()).resolve().getConfig("dcsim");
             var input = new RunCsvInputFactory().build(config, conf);
             plan = TrainGlobal.collectLegs(input, new HashSet<>(input.trainIds()));
         }
-        write(Path.of(args[0]), Path.of(args[1]), Path.of(args[2]), args[3], sampleInterval, plan);
+        write(Path.of(args[0]), Path.of(args[1]), Path.of(args[2]), args[3], sampleInterval, plan, profilePrefix);
     }
 
     public static void write(Path source, Path longtable, Path output, String calcType,
                              double sampleInterval) throws IOException {
-        write(source, longtable, output, calcType, sampleInterval, null);
+        write(source, longtable, output, calcType, sampleInterval, null, null);
     }
 
     private static void write(Path source, Path longtable, Path output, String calcType,
-                              double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan)
+                              double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan, String profilePrefix)
             throws IOException {
         if (!Double.isFinite(sampleInterval) || sampleInterval <= 0 || calcType.isBlank()) {
             throw new IllegalArgumentException("Supply a calculation type and positive sample interval");
@@ -81,7 +104,7 @@ public final class TrainLegGlobal {
                 insertColumn(sheet, CONSUMED, DIFF_CONSUMED);
                 insertColumn(sheet, REGENERATED, DIFF_REGENERATED);
             }
-            int updated = update(sheet, calcType, passages, plan, ticks, sampleInterval);
+            int updated = update(sheet, calcType, passages, plan, ticks, sampleInterval, profilePrefix);
             if (updated == 0) {
                 throw new IllegalArgumentException("No complete matching legs for " + calcType);
             }
@@ -170,7 +193,7 @@ public final class TrainLegGlobal {
 
     private static int update(Sheet sheet, String calcType, List<Passage> passages,
                               Map<String, List<TrainGlobal.Leg>> plan,
-                              Map<String, NavigableMap<Double, Tick>> ticks, double interval) {
+                              Map<String, NavigableMap<Double, Tick>> ticks, double interval, String profilePrefix) {
         Row header = sheet.getRow(0);
         int calc = column(header, "calc type");
         int train = column(header, "train");
@@ -191,7 +214,7 @@ public final class TrainLegGlobal {
             double endM = number(row, end);
             double durationS = number(row, duration);
             Optional<Passage> match = plan != null
-                    ? plannedPassage(plan, ticks, pattern, value(row, from), value(row, to), calcType, interval)
+                    ? plannedPassage(plan, ticks, pattern, value(row, from), value(row, to), calcType, interval, profilePrefix)
                     : passages.stream()
                     .filter(p -> p.matches(pattern, startM, endM, durationS))
                     .min(Comparator.comparing(Passage::endsBeforeStop)
@@ -252,14 +275,15 @@ public final class TrainLegGlobal {
 
     private static Optional<Passage> plannedPassage(
             Map<String, List<TrainGlobal.Leg>> plan, Map<String, NavigableMap<Double, Tick>> ticks,
-            String sourceTrain, String from, String to, String calcType, double interval) {
+            String sourceTrain, String from, String to, String calcType, double interval, String profilePrefix) {
         Passage best = null;
         TrainGlobal.Profile matchedProfile = null;
+        String prefix = (profilePrefix == null ? sourceTrain : profilePrefix) + "_";
         for (var entry : plan.entrySet()) {
             for (TrainGlobal.Leg leg : entry.getValue()) {
                 TrainGlobal.Profile profile = leg.profile();
                 String filename = profile.file().getFileName().toString();
-                if (!filename.regionMatches(true, 0, sourceTrain + "_", 0, sourceTrain.length() + 1)
+                if (!filename.regionMatches(true, 0, prefix, 0, prefix.length())
                         || !leg.from().strip().equalsIgnoreCase(from.strip())
                         || !leg.to().strip().equalsIgnoreCase(to.strip())
                         || !matchesSheet(calcType.strip(), profile.sheet())) {
