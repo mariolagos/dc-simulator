@@ -61,7 +61,9 @@ final class GraphicalTimetableMarkerWriter {
             for (Map.Entry<String, StationRange> station : legacyStations.entrySet()) {
                 emit(writer, emitted, station.getKey(), station.getValue().centre(), "STATION", "");
             }
-            writeSupplyPoints(writer, emitted, context, mapper, routes);
+            String showPath = "report.graphical-timetable.show-electrical-objects";
+            if (context.scenario().hasPath(showPath) && context.scenario().getBoolean(showPath))
+                writeSupplyPoints(writer, emitted, context, mapper, routes);
             String previous = null;
             for (Map.Entry<String, Double> section : mapper.sectionOffsetsM.entrySet()) {
                 if (previous != null) emit(writer, emitted, previous + "/" + section.getKey(), section.getValue(), "SECTION_BOUNDARY", directional ? "BOTH" : "",

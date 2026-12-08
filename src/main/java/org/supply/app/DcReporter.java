@@ -44,6 +44,9 @@ public final class DcReporter {
     static final double MIN_POWER_DEFICIT_W =
             Double.parseDouble(System.getProperty(
                     "dcsim.report.minPowerDeficitW", "1000.0"));
+    static final double MIN_REGEN_LIMITATION_W =
+            Double.parseDouble(System.getProperty(
+                    "dcsim.report.minRegenLimitationW", "1000.0"));
     static final double MAX_EVENT_GAP_S =
             Double.parseDouble(System.getProperty(
                     "dcsim.report.maxEventGapS", "1.01"));
@@ -597,7 +600,8 @@ public final class DcReporter {
 
     enum DeviationType {
         UNDER_VOLTAGE,
-        POWER_DEFICIT
+        POWER_DEFICIT,
+        REGEN_LIMITATION
     }
 
     static final class RawDeviation {
@@ -644,6 +648,7 @@ public final class DcReporter {
         Double endRoutePositionM;
         Double minVoltageV;
         Double maxPowerDeficitW;
+        Double maxRegenLimitationW;
         int sampleCount;
 
         DeviationPeriod(RawDeviation deviation) {
@@ -658,7 +663,8 @@ public final class DcReporter {
             this.startRoutePositionM = deviation.routePositionM;
             this.endRoutePositionM = deviation.routePositionM;
             this.minVoltageV = deviation.voltageV;
-            this.maxPowerDeficitW = deviation.powerDeficitW;
+            this.maxPowerDeficitW = deviation.type == DeviationType.POWER_DEFICIT ? deviation.powerDeficitW : null;
+            this.maxRegenLimitationW = deviation.type == DeviationType.REGEN_LIMITATION ? deviation.powerDeficitW : null;
             this.sampleCount = 1;
         }
 
@@ -676,8 +682,10 @@ public final class DcReporter {
             endPositionM = deviation.positionM;
             endRoutePositionM = deviation.routePositionM;
             minVoltageV = minimum(minVoltageV, deviation.voltageV);
-            maxPowerDeficitW = maximum(
-                    maxPowerDeficitW, deviation.powerDeficitW);
+            if (deviation.type == DeviationType.POWER_DEFICIT)
+                maxPowerDeficitW = maximum(maxPowerDeficitW, deviation.powerDeficitW);
+            if (deviation.type == DeviationType.REGEN_LIMITATION)
+                maxRegenLimitationW = maximum(maxRegenLimitationW, deviation.powerDeficitW);
             sampleCount++;
         }
     }
@@ -686,9 +694,12 @@ public final class DcReporter {
         final String sectionId;
         final String trackId;
         int periodCount;
+        int regenLimitationPeriodCount;
+        double regenLimitationDurationS;
         double totalDurationS;
         Double minVoltageV;
         Double maxPowerDeficitW;
+        Double maxRegenLimitationW;
         final List<String> trainIds = new ArrayList<>();
 
         SectorSummary(String sectionId, String trackId) {
@@ -698,6 +709,11 @@ public final class DcReporter {
 
         void add(DeviationPeriod period) {
             periodCount++;
+            if (period.type == DeviationType.REGEN_LIMITATION) {
+                regenLimitationPeriodCount++;
+                regenLimitationDurationS += period.endTimeS - period.startTimeS;
+            }
+            maxRegenLimitationW = maximum(maxRegenLimitationW, period.maxRegenLimitationW);
             totalDurationS += period.endTimeS - period.startTimeS;
             minVoltageV = minimum(minVoltageV, period.minVoltageV);
             maxPowerDeficitW = maximum(

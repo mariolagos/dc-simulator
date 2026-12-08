@@ -175,6 +175,7 @@ public class DcReporterTest {
         Config scenario = ConfigFactory.parseString(
                 "report.graphical-timetable {"
                         + "\n enabled = true"
+                        + "\n show-electrical-objects = true"
                         + "\n base-route.sections = [\"101\", \"200\"]"
                         + "\n"
                         + " }\n"
@@ -305,6 +306,7 @@ public class DcReporterTest {
         Config scenario = ConfigFactory.parseString(
                 "report.graphical-timetable {\n"
                         + " enabled = true\n"
+                        + " show-electrical-objects = true\n"
                         + " base-route { id=\"TEST-WE\", sections=[\"101\",\"102\"] }\n"
                         + "}\n"
                         + "dcsim {\n"

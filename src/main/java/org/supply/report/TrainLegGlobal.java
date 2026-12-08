@@ -3,19 +3,30 @@ package org.supply.report;
 import com.typesafe.config.ConfigFactory;
 import org.apache.poi.ss.usermodel.*;
 import org.supply.loader.RunCsvInputFactory;
-import org.apache.poi.xssf.usermodel.XSSFCell;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
 import java.io.IOException;
 import java.nio.file.*;
 import java.util.*;
 
-/** Adds DC energy differences per RunExcel leg using the simulator longtable. */
+/** Writes requested running energy, pre-departure dwell energy and DC differences per leg. */
 public final class TrainLegGlobal {
     private static final String CONSUMED = "consumed energy [kWh]";
     private static final String REGENERATED = "regenerated energy [kWh]";
-    private static final String DIFF_CONSUMED = "diff " + CONSUMED;
-    private static final String DIFF_REGENERATED = "diff " + REGENERATED;
+    private static final String NET = "net electric energy [kWh]";
+    private static final String BEFORE_DEPARTURE = "requested energy before departure [kWh]";
+    private static final String ACTUAL_BEFORE_DEPARTURE = "actual energy before departure [kWh]";
+    private static final String REQUESTED_CONSUMED = "requested consumed energy [kWh]";
+    private static final String DEV_CONSUMED = "dev consumed energy [kWh]";
+    private static final String REQUESTED_REGENERATED = "requested regenerated energy [kWh]";
+    private static final String DEV_REGENERATED = "dev regenerated energy [kWh]";
+    private static final String REQUESTED_NET = "requested net electric energy [kWh]";
+    private static final String ACTUAL_NET = "actual net electric energy [kWh]";
+    private static final String SCHEMA = "requested-actual-v2";
+    private static final String BA_SHEET = "BA Summaries";
+    private static final List<String> ENERGY_COLUMNS = List.of(BEFORE_DEPARTURE,
+            ACTUAL_BEFORE_DEPARTURE, REQUESTED_CONSUMED, DEV_CONSUMED,
+            REQUESTED_REGENERATED, DEV_REGENERATED, REQUESTED_NET, ACTUAL_NET);
     private static final double POSITION_TOLERANCE_M = 2.0;
     private static final double DURATION_TOLERANCE_S = 2.0;
     private static final double J_PER_KWH = 3_600_000.0;
@@ -74,8 +85,8 @@ public final class TrainLegGlobal {
         write(source, longtable, output, calcType, sampleInterval, null, null);
     }
 
-    private static void write(Path source, Path longtable, Path output, String calcType,
-                              double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan, String profilePrefix)
+    static void write(Path source, Path longtable, Path output, String calcType,
+                      double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan, String profilePrefix)
             throws IOException {
         if (!Double.isFinite(sampleInterval) || sampleInterval <= 0 || calcType.isBlank()) {
             throw new IllegalArgumentException("Supply a calculation type and positive sample interval");
@@ -95,21 +106,147 @@ public final class TrainLegGlobal {
         }
         boolean existing = Files.exists(destination);
         try (var original = readWorkbook(source);
-             var result = readWorkbook(existing ? destination : source)) {
+             var prior = existing ? readWorkbook(destination) : null;
+             var result = readWorkbook(source)) {
             Sheet sourceSheet = summaries(original);
-            Sheet sheet = summaries(result);
-            if (existing) {
-                verifySource(sourceSheet, sheet);
-            } else {
-                insertColumn(sheet, CONSUMED, DIFF_CONSUMED);
-                insertColumn(sheet, REGENERATED, DIFF_REGENERATED);
-            }
+            if (prior != null) verifySource(sourceSheet, summaries(prior), prior.getSheet(BA_SHEET));
+            Sheet sheet = buildSummary(result, sourceSheet, prior);
             int updated = update(sheet, calcType, passages, plan, ticks, sampleInterval, profilePrefix);
-            if (updated == 0) {
-                throw new IllegalArgumentException("No complete matching legs for " + calcType);
-            }
+            if (updated == 0) throw new IllegalArgumentException(
+                    "No complete matching legs for " + calcType
+                            + "; INPUT p_req_W and RESULT p_W with full running coverage are required");
+            writeEnergyBasis(result, prior, calcType, sampleInterval);
             save(result, destination);
             System.out.printf("Updated %d leg(s) for %s%n", updated, calcType);
+        }
+    }
+
+    private static void writeEnergyBasis(Workbook book, Workbook prior, String calcType, double interval) {
+        ValueCopier copier = new ValueCopier();
+        Sheet old = prior == null ? null : prior.getSheet("DC energy basis");
+        if (book.getSheet("DC energy basis") != null)
+            book.removeSheetAt(book.getSheetIndex("DC energy basis"));
+        Sheet sheet = book.createSheet("DC energy basis");
+        String[] names = {"calc type", "running energy signal", "before departure", "sample interval [s]", "schema", "deviation convention", "net energy"};
+        Row h = sheet.createRow(0);
+        for (int i = 0; i < names.length; i++) h.createCell(i).setCellValue(names[i]);
+        int rowIndex = 1;
+        if (old != null && isCurrentSchema(prior)) {
+            for (Row row : old) {
+                if (row.getRowNum() == 0 || calcType.strip().equalsIgnoreCase(value(row, 0).strip())) continue;
+                Row copied = sheet.createRow(rowIndex++);
+                for (int i = 0; i < names.length; i++) copier.copy(row.getCell(i), copied.createCell(i));
+            }
+        }
+        Row row = sheet.createRow(rowIndex);
+        row.createCell(0).setCellValue(calcType);
+        row.createCell(1).setCellValue("INPUT p_req_W and RESULT p_W; independently split positive/negative, integrated over the same profile leg");
+        row.createCell(2).setCellValue("Separate complete preceding dwell, requested and actual; blank when unavailable; first leg has no preceding arrival");
+        row.createCell(3).setCellValue(interval);
+        row.createCell(4).setCellValue(SCHEMA);
+        row.createCell(5).setCellValue("Requested minus actual, separately for consumed and signed regenerated running energy");
+        row.createCell(6).setCellValue("Requested = requested dwell + requested consumed + requested regenerated; actual = actual dwell + requested consumed - dev consumed + requested regenerated - dev regenerated. Blank if the corresponding dwell is unknown.");
+        for (int i = 0; i < names.length; i++) sheet.setColumnWidth(i, (i == 0 ? 14 : 60) * 256);
+        book.setForceFormulaRecalculation(true);
+    }
+
+    private static boolean isCurrentSchema(Workbook book) {
+        Sheet basis = book.getSheet("DC energy basis");
+        if (basis == null) return false;
+        for (Row row : basis) if (SCHEMA.equals(value(row, 4))) return true;
+        return false;
+    }
+
+    /** Keep source BA data separate; never label untouched BA energies as requested DC values. */
+    private static Sheet buildSummary(Workbook result, Sheet source, Workbook prior) {
+        ValueCopier copier = new ValueCopier();
+        Row sourceHeader = header(source);
+        List<String> names = new ArrayList<>();
+        boolean energyInserted = false;
+        for (Cell cell : sourceHeader) {
+            String name = cell.toString().strip();
+            if (name.equalsIgnoreCase(CONSUMED)) {
+                names.addAll(ENERGY_COLUMNS.subList(0, 6)); energyInserted = true;
+            } else if (name.equalsIgnoreCase(NET)) {
+                names.add(REQUESTED_NET); names.add(ACTUAL_NET);
+            } else if (!name.equalsIgnoreCase(REGENERATED)) names.add(outputName(name));
+        }
+        if (!energyInserted) throw new IllegalArgumentException("Source must be the original RunExcel global workbook, not a DC output");
+        if (!names.contains(REQUESTED_NET)) { names.add(REQUESTED_NET); names.add(ACTUAL_NET); }
+        int sheetIndex = result.getSheetIndex("Summaries");
+        result.removeSheetAt(sheetIndex);
+        Sheet sheet = result.createSheet("Summaries");
+        result.setSheetOrder("Summaries", sheetIndex);
+        if (result.getSheet(BA_SHEET) != null) result.removeSheetAt(result.getSheetIndex(BA_SHEET));
+        Sheet ba = result.createSheet(BA_SHEET);
+        Row h = sheet.createRow(0), bh = ba.createRow(0);
+        for (int i = 0; i < names.size(); i++) h.createCell(i).setCellValue(names.get(i));
+        for (Cell c : sourceHeader) copier.copy(c, bh.createCell(c.getColumnIndex()));
+        Sheet previous = prior != null && isCurrentSchema(prior) ? summaries(prior) : null;
+        Row previousHeader = previous == null ? null : header(previous);
+        if (prior != null && previous == null) System.err.println(
+                "Migrating legacy output: old BA/difference values are not reused under the new energy schema; rerun each required calculation type.");
+        for (int offset = 1; offset <= source.getLastRowNum() - sourceHeader.getRowNum(); offset++) {
+            Row input = source.getRow(sourceHeader.getRowNum() + offset);
+            if (input == null) continue;
+            Row row = sheet.createRow(offset), bar = ba.createRow(offset);
+            row.setHeight(input.getHeight());
+            Row previousRow = previous == null ? null : previous.getRow(previousHeader.getRowNum() + offset);
+            for (Cell c : input) copier.copy(c, bar.createCell(c.getColumnIndex()));
+            for (int col = 0; col < names.size(); col++) {
+                String name = names.get(col);
+                Cell cell = row.createCell(col);
+                if (ENERGY_COLUMNS.contains(name)) {
+                    if (previousRow != null) copier.copy(previousRow.getCell(column(previousHeader, name)), cell);
+                } else {
+                    String originalName = name.startsWith("BA ") ? name.substring(3) : name;
+                    copier.copy(input.getCell(column(sourceHeader, originalName)), cell);
+                }
+            }
+        }
+        CellStyle energyStyle = result.createCellStyle();
+        energyStyle.setDataFormat(result.createDataFormat().getFormat("0.000000"));
+        for (int col = 0; col < names.size(); col++) {
+            String name = names.get(col);
+            sheet.setColumnWidth(col, Math.min(60, Math.max(12, name.length() + 2)) * 256);
+            if (ENERGY_COLUMNS.contains(name)) for (Row row : sheet)
+                if (row.getRowNum() > 0) row.getCell(col, Row.MissingCellPolicy.CREATE_NULL_AS_BLANK).setCellStyle(energyStyle);
+        }
+        sheet.createFreezePane(0, 1);
+        ba.createFreezePane(0, 1);
+        for (int i = 0; i < sourceHeader.getLastCellNum(); i++)
+            ba.setColumnWidth(i, Math.min(60, Math.max(12, value(sourceHeader, i).length() + 2)) * 256);
+        return sheet;
+    }
+
+    private static String outputName(String name) {
+        return switch (name.toLowerCase(Locale.ROOT)) {
+            case "mechanical energy [kwh]", "cost [sek]", "consumed fuel [l]" -> "BA " + name;
+            default -> name;
+        };
+    }
+
+    /** Copy cached values and reuse styles; formulas must not shift with the new columns. */
+    private static final class ValueCopier {
+        private final Map<Workbook, Map<Short, CellStyle>> styles = new IdentityHashMap<>();
+        void copy(Cell from, Cell to) {
+            if (from == null) return;
+            CellType type = from.getCellType() == CellType.FORMULA
+                    ? from.getCachedFormulaResultType() : from.getCellType();
+            switch (type) {
+                case NUMERIC -> to.setCellValue(from.getNumericCellValue());
+                case STRING -> to.setCellValue(from.getStringCellValue());
+                case BOOLEAN -> to.setCellValue(from.getBooleanCellValue());
+                case ERROR -> to.setCellErrorValue(from.getErrorCellValue());
+                default -> to.setBlank();
+            }
+            CellStyle style = styles.computeIfAbsent(from.getSheet().getWorkbook(), k -> new HashMap<>())
+                    .computeIfAbsent(from.getCellStyle().getIndex(), k -> {
+                        CellStyle cloned = to.getSheet().getWorkbook().createCellStyle();
+                        cloned.cloneStyleFrom(from.getCellStyle());
+                        return cloned;
+                    });
+            to.setCellStyle(style);
         }
     }
 
@@ -121,10 +258,26 @@ public final class TrainLegGlobal {
 
     private static Sheet summaries(Workbook book) {
         Sheet sheet = book.getSheet("Summaries");
-        if (sheet == null || sheet.getRow(0) == null) {
-            throw new IllegalArgumentException("Missing Summaries sheet or header");
-        }
+        if (sheet == null) throw new IllegalArgumentException("Missing Summaries sheet");
+        header(sheet);
         return sheet;
+    }
+
+    /** RunExcel workbooks may contain a manually added summary above the table. */
+    private static Row header(Sheet sheet) {
+        Row found = null;
+        for (Row row : sheet) {
+            if (hasColumn(row, "calc type") && hasColumn(row, "train")
+                    && hasColumn(row, "from") && hasColumn(row, "to")
+                    && ((hasColumn(row, CONSUMED) && hasColumn(row, REGENERATED))
+                    || (hasColumn(row, REQUESTED_CONSUMED) && hasColumn(row, REQUESTED_REGENERATED)))) {
+                if (found != null) throw new IllegalArgumentException("Multiple Summaries table headers");
+                found = row;
+            }
+        }
+        if (found == null) throw new IllegalArgumentException(
+                "Missing Summaries header with calc type, train, from, to and energy columns");
+        return found;
     }
 
     private static int column(Row header, String name) {
@@ -136,46 +289,41 @@ public final class TrainLegGlobal {
         throw new IllegalArgumentException("Missing column: " + name);
     }
 
-    private static void insertColumn(Sheet sheet, String after, String name) {
-        Row header = sheet.getRow(0);
-        int index = column(header, after) + 1;
-        int last = header.getLastCellNum() - 1;
-        CellCopyPolicy policy = new CellCopyPolicy();
-        for (Row row : sheet) {
-            for (int col = row.getLastCellNum() - 1; col >= index; col--) {
-                Cell old = row.getCell(col);
-                if (old == null) continue;
-                XSSFCell shifted = (XSSFCell) row.createCell(col + 1);
-                shifted.copyCellFrom(old, policy);
-                row.removeCell(old);
-            }
-        }
-        for (int col = last; col >= index; col--) {
-            sheet.setColumnWidth(col + 1, sheet.getColumnWidth(col));
-        }
-        header.createCell(index).setCellValue(name);
-        sheet.setColumnWidth(index, (name.length() + 4) * 256);
+    private static boolean hasColumn(Row header, String name) {
+        for (Cell cell : header) if (name.equalsIgnoreCase(cell.toString().strip())) return true;
+        return false;
     }
 
-    // Refuse to attach previously saved values to a different source row.
-    private static void verifySource(Sheet source, Sheet target) {
-        Row header = source.getRow(0);
-        Row out = target.getRow(0);
-        int consumed = column(out, DIFF_CONSUMED);
-        int regenerated = column(out, DIFF_REGENERATED);
-        if (source.getLastRowNum() != target.getLastRowNum()
-                || out.getLastCellNum() != header.getLastCellNum() + 2) {
-            throw new IllegalArgumentException("Output workbook does not match the RunExcel source");
-        }
-        for (int row = 0; row <= source.getLastRowNum(); row++) {
-            int inputColumn = 0;
-            for (int col = 0; col < out.getLastCellNum(); col++) {
-                if (col == consumed || col == regenerated) continue;
-                if (!value(source.getRow(row), inputColumn++).equals(value(target.getRow(row), col))) {
-                    throw new IllegalArgumentException("Output differs from source at row " + (row + 1));
-                }
+    private static void verifySource(Sheet source, Sheet target, Sheet baSnapshot) {
+        // New outputs retain the complete original data table, including original BA energies.
+        Sheet reference = baSnapshot == null ? target : baSnapshot;
+        Row inputHeader = header(source), out = header(reference);
+        if (source.getLastRowNum() - inputHeader.getRowNum() != reference.getLastRowNum() - out.getRowNum())
+            throw new IllegalArgumentException("Output workbook does not match the RunExcel source row count");
+        for (Cell h : inputHeader) {
+            String name = h.toString().strip();
+            if (baSnapshot == null && (name.equalsIgnoreCase(CONSUMED)
+                    || name.equalsIgnoreCase(REGENERATED) || name.equalsIgnoreCase(NET))) continue;
+            int outputColumn = column(out, name);
+            for (int offset = 1; offset <= source.getLastRowNum() - inputHeader.getRowNum(); offset++) {
+                if (!sourceValue(source.getRow(inputHeader.getRowNum() + offset), h.getColumnIndex())
+                        .equals(sourceValue(reference.getRow(out.getRowNum() + offset), outputColumn)))
+                    throw new IllegalArgumentException("Output differs from source at data row " + offset + ", column " + name);
             }
         }
+    }
+
+    private static String sourceValue(Row row, int column) {
+        Cell c = row == null ? null : row.getCell(column);
+        if (c == null) return "";
+        CellType type = c.getCellType() == CellType.FORMULA ? c.getCachedFormulaResultType() : c.getCellType();
+        return switch (type) {
+            case NUMERIC -> Double.toString(c.getNumericCellValue());
+            case STRING -> c.getStringCellValue();
+            case BOOLEAN -> Boolean.toString(c.getBooleanCellValue());
+            case ERROR -> "ERROR:" + c.getErrorCellValue();
+            default -> "";
+        };
     }
 
     private static String value(Row row, int column) {
@@ -194,7 +342,7 @@ public final class TrainLegGlobal {
     private static int update(Sheet sheet, String calcType, List<Passage> passages,
                               Map<String, List<TrainGlobal.Leg>> plan,
                               Map<String, NavigableMap<Double, Tick>> ticks, double interval, String profilePrefix) {
-        Row header = sheet.getRow(0);
+        Row header = header(sheet);
         int calc = column(header, "calc type");
         int train = column(header, "train");
         int from = column(header, "from");
@@ -202,11 +350,14 @@ public final class TrainLegGlobal {
         int start = column(header, "start position [m]");
         int end = column(header, "end position [m]");
         int duration = column(header, "achieved end time [s]");
-        int consumed = column(header, DIFF_CONSUMED);
-        int regenerated = column(header, DIFF_REGENERATED);
+        int consumed = column(header, DEV_CONSUMED);
+        int regenerated = column(header, DEV_REGENERATED);
+        int requestedConsumed = column(header, REQUESTED_CONSUMED);
+        int requestedRegenerated = column(header, REQUESTED_REGENERATED);
+        int beforeDeparture = column(header, BEFORE_DEPARTURE);
         int updated = 0;
         for (Row row : sheet) {
-            if (row.getRowNum() == 0 || !calcType.strip().equalsIgnoreCase(value(row, calc).strip())) {
+            if (row.getRowNum() <= header.getRowNum() || !calcType.strip().equalsIgnoreCase(value(row, calc).strip())) {
                 continue;
             }
             String pattern = new DataFormatter(Locale.ROOT).formatCellValue(row.getCell(train)).strip();
@@ -221,13 +372,25 @@ public final class TrainLegGlobal {
                             .thenComparingDouble(Passage::startS)
                             .thenComparing(Passage::train));
             if (match.isEmpty()) {
+                // Never leave BA energy masquerading as requested DC energy on an unmatched row.
+                for (String name : ENERGY_COLUMNS) row.getCell(column(header, name)).setBlank();
                 System.err.printf("No complete match for row %d (%s %s to %s)%n",
                         row.getRowNum() + 1, pattern, value(row, from), value(row, to));
                 continue;
             }
             Passage p = match.get();
-            row.createCell(consumed).setCellValue(p.consumedJ / J_PER_KWH);
-            row.createCell(regenerated).setCellValue(p.regeneratedJ / J_PER_KWH);
+            row.getCell(requestedConsumed).setCellValue(p.requestedConsumedJ / J_PER_KWH);
+            row.getCell(requestedRegenerated).setCellValue(p.requestedRegeneratedJ / J_PER_KWH);
+            setEnergy(row, beforeDeparture, p.dwell == null ? null : p.dwell.requestedJ);
+            setEnergy(row, column(header, ACTUAL_BEFORE_DEPARTURE), p.dwell == null ? null : p.dwell.actualJ);
+            if (p.dwell == null || p.dwell.requestedJ == null || p.dwell.actualJ == null)
+                System.err.printf("Row %d: incomplete pre-departure coverage; unknown dwell and total-net cells remain blank%n", row.getRowNum() + 1);
+            row.getCell(consumed).setCellValue(p.devConsumedJ() / J_PER_KWH);
+            row.getCell(regenerated).setCellValue(p.devRegeneratedJ() / J_PER_KWH);
+            setEnergy(row, column(header, REQUESTED_NET), p.dwell == null || p.dwell.requestedJ == null
+                    ? null : p.requestedConsumedJ + p.requestedRegeneratedJ + p.dwell.requestedJ);
+            setEnergy(row, column(header, ACTUAL_NET), p.dwell == null || p.dwell.actualJ == null
+                    ? null : p.actualConsumedJ + p.actualRegeneratedJ + p.dwell.actualJ);
             System.out.printf(Locale.ROOT, "Row %d: %s %.3f to %.3f s%n",
                     row.getRowNum() + 1, p.train, p.startS, p.endS);
             if (p.endsBeforeStop) {
@@ -238,6 +401,11 @@ public final class TrainLegGlobal {
             updated++;
         }
         return updated;
+    }
+
+    private static void setEnergy(Row row, int column, Double joules) {
+        Cell cell = row.getCell(column, Row.MissingCellPolicy.CREATE_NULL_AS_BLANK);
+        if (joules == null) cell.setBlank(); else cell.setCellValue(joules / J_PER_KWH);
     }
 
     private static Map<String, NavigableMap<Double, Tick>> readTrainTicks(Path file) throws IOException {
@@ -258,8 +426,8 @@ public final class TrainLegGlobal {
                 String signal = fields[6];
                 String stage = fields[9];
                 boolean selected = switch (signal) {
-                    case "p_dev_W", "p_delta_W" -> "RESULT".equals(stage);
-                    case "electric_route_id", "electric_route_position_m", "speed_mps" -> "INPUT".equals(stage);
+                    case "p_W" -> "RESULT".equals(stage);
+                    case "electric_route_id", "electric_route_position_m", "speed_mps", "p_req_W" -> "INPUT".equals(stage);
                     default -> false;
                 };
                 if (!selected) continue;
@@ -294,9 +462,22 @@ public final class TrainLegGlobal {
                 }
                 matchedProfile = profile;
                 Passage candidate = integrateLeg(entry.getKey(), leg, ticks.get(entry.getKey()), interval);
+                if (candidate != null) {
+                    Double dwellStart = null;
+                    for (TrainGlobal.Leg previous : entry.getValue()) {
+                        if (previous.endS() <= leg.startS()
+                                && previous.to().strip().equalsIgnoreCase(leg.from().strip())
+                                && (dwellStart == null || previous.endS() > dwellStart))
+                            dwellStart = previous.endS();
+                    }
+                    candidate = candidate.withBeforeDeparture(dwellStart == null ? null
+                            : integrateDwell(ticks.get(entry.getKey()), dwellStart, leg.startS(), leg.route(), interval));
+                }
                 if (candidate != null && (best == null
-                        || candidate.startS < best.startS
-                        || (candidate.startS == best.startS && candidate.train.compareTo(best.train) < 0))) {
+                        || (candidate.hasCompleteDwell() && !best.hasCompleteDwell())
+                        || ((candidate.hasCompleteDwell()) == (best.hasCompleteDwell())
+                        && (candidate.startS < best.startS
+                        || (candidate.startS == best.startS && candidate.train.compareTo(best.train) < 0))))) {
                     best = candidate;
                 }
             }
@@ -309,8 +490,8 @@ public final class TrainLegGlobal {
                 || ("Follow".equalsIgnoreCase(calcType) && "followCalc_".equalsIgnoreCase(sheet));
     }
 
-    private static Passage integrateLeg(String train, TrainGlobal.Leg leg,
-                                        NavigableMap<Double, Tick> samples, double interval) {
+    static Passage integrateLeg(String train, TrainGlobal.Leg leg,
+                                NavigableMap<Double, Tick> samples, double interval) {
         if (samples == null || samples.floorKey(leg.startS()) == null
                 || samples.lastKey() < leg.endS() - TrainGlobal.ARRIVAL_TIME_TOLERANCE_S) {
             return null;
@@ -321,21 +502,68 @@ public final class TrainLegGlobal {
         if (end <= leg.startS()) return null;
 
         double previous = samples.floorKey(leg.startS());
-        double consumed = 0;
-        double regenerated = 0;
+        double actualConsumed = 0, actualRegenerated = 0, requestedConsumed = 0, requestedRegenerated = 0;
         for (var entry : samples.subMap(previous, false, availableEnd, true).entrySet()) {
             double time = entry.getKey();
             Tick tick = entry.getValue();
             if (Math.abs(time - previous - interval) > Math.max(1e-8, interval * 1e-6)
-                    || tick.deltaW == null || !leg.route().equalsIgnoreCase(tick.route)) {
+                    || tick.actualW == null || tick.requestedW == null || !leg.route().equalsIgnoreCase(tick.route)) {
                 return null;
             }
             double dt = Math.min(time, end) - Math.max(previous, leg.startS());
-            consumed += Math.max(tick.deltaW, 0) * dt;
-            regenerated += Math.min(tick.deltaW, 0) * dt;
+            actualConsumed += Math.max(tick.actualW, 0) * dt;
+            actualRegenerated += Math.min(tick.actualW, 0) * dt;
+            requestedConsumed += Math.max(tick.requestedW, 0) * dt;
+            requestedRegenerated += Math.min(tick.requestedW, 0) * dt;
             previous = time;
         }
-        return new Passage(train, leg.route(), leg.startS(), end, 0, 0, consumed, regenerated, false);
+        return new Passage(train, leg.route(), leg.startS(), end, 0, 0, requestedConsumed, requestedRegenerated,
+                actualConsumed, actualRegenerated, null, false);
+    }
+
+    /** Validate standstill strictly inside the dwell; integrate its full time bounds. */
+    static Dwell integrateDwell(NavigableMap<Double, Tick> samples, double start, double end,
+                                String route, double interval) {
+        if (!Double.isFinite(start) || !Double.isFinite(end) || end < start
+                || !Double.isFinite(interval) || interval <= 0) {
+            throw new IllegalArgumentException("Invalid dwell time bounds or sample interval");
+        }
+        if (start == end) return new Dwell(0.0, 0.0);
+        if (samples == null || samples.isEmpty()) return null;
+
+        // Arrival/departure samples may still/already have a nonzero speed.
+        // Only strictly interior samples establish and validate standstill.
+        NavigableMap<Double, Tick> interior = samples.subMap(start, false, end, false);
+        if (interior.isEmpty()) {
+            System.err.printf(Locale.ROOT,
+                    "Dwell %.6f to %.6f s: no interior sample; dwell energy unavailable%n", start, end);
+            return null;
+        }
+        Tick reference = interior.firstEntry().getValue();
+        if (reference.position == null) return null;
+        for (Tick tick : interior.values()) {
+            if (!route.equalsIgnoreCase(tick.route)
+                    || tick.speed == null || tick.speed != 0 || tick.position == null
+                    || Math.abs(tick.position - reference.position) > POSITION_TOLERANCE_M) return null;
+        }
+
+        Double floor = samples.floorKey(start), ceiling = samples.ceilingKey(end);
+        if (floor == null || ceiling == null) return null;
+        double previous = floor, requested = 0, actual = 0;
+        boolean requestedCovered = true, actualCovered = true;
+        // Retain the running-energy right-endpoint convention and clip the
+        // boundary intervals. Do not shorten the energy interval to the interior.
+        for (var entry : samples.subMap(floor, false, ceiling, true).entrySet()) {
+            Tick tick = entry.getValue();
+            double time = entry.getKey();
+            if (Math.abs(time - previous - interval) > Math.max(1e-8, interval * 1e-6)
+                    || !route.equalsIgnoreCase(tick.route)) return null;
+            double dt = Math.min(time, end) - Math.max(previous, start);
+            if (tick.requestedW == null) requestedCovered = false; else requested += tick.requestedW * dt;
+            if (tick.actualW == null) actualCovered = false; else actual += tick.actualW * dt;
+            previous = time;
+        }
+        return new Dwell(requestedCovered ? requested : null, actualCovered ? actual : null);
     }
 
     private static void collectPassages(String train, NavigableMap<Double, Tick> ticks,
@@ -344,8 +572,9 @@ public final class TrainLegGlobal {
         double previous = Double.NaN;
         boolean moving = false;
         boolean covered = true;
-        double consumed = 0;
-        double regenerated = 0;
+        double actualConsumed = 0;
+        double actualRegenerated = 0;
+        double requestedConsumed = 0, requestedRegenerated = 0;
         double lastTime = ticks.lastKey();
         for (var entry : ticks.entrySet()) {
             Tick tick = entry.getValue();
@@ -354,11 +583,13 @@ public final class TrainLegGlobal {
             previous = time;
             if (departure != null) {
                 covered &= Math.abs(dt - interval) <= Math.max(1e-8, interval * 1e-6)
-                        && tick.deltaW != null && tick.speed != null
+                        && tick.actualW != null && tick.requestedW != null && tick.speed != null
                         && departure.getValue().route.equalsIgnoreCase(tick.route);
                 if (covered) {
-                    consumed += Math.max(tick.deltaW, 0) * dt;
-                    regenerated += Math.min(tick.deltaW, 0) * dt;
+                    actualConsumed += Math.max(tick.actualW, 0) * dt;
+                    actualRegenerated += Math.min(tick.actualW, 0) * dt;
+                    requestedConsumed += Math.max(tick.requestedW, 0) * dt;
+                    requestedRegenerated += Math.min(tick.requestedW, 0) * dt;
                 }
             }
             boolean stopped = tick.speed != null && tick.speed == 0;
@@ -367,7 +598,8 @@ public final class TrainLegGlobal {
             if ((stopped || terminalSample) && departure != null && covered
                     && (moving || !stopped) && tick.position != null) {
                 passages.add(new Passage(train, tick.route, departure.getKey(), time,
-                        departure.getValue().position, tick.position, consumed, regenerated, !stopped));
+                        departure.getValue().position, tick.position, requestedConsumed, requestedRegenerated,
+                        actualConsumed, actualRegenerated, null, !stopped));
             }
             if (!stopped) {
                 moving = true;
@@ -376,8 +608,10 @@ public final class TrainLegGlobal {
             departure = tick.route != null && tick.position != null ? entry : null;
             moving = false;
             covered = true;
-            consumed = 0;
-            regenerated = 0;
+            actualConsumed = 0;
+            actualRegenerated = 0;
+            requestedConsumed = 0;
+            requestedRegenerated = 0;
         }
     }
 
@@ -408,9 +642,18 @@ public final class TrainLegGlobal {
         }
     }
 
-    private record Passage(String train, String route, double startS, double endS,
-                           double startM, double endM, double consumedJ, double regeneratedJ,
-                           boolean endsBeforeStop) {
+    record Dwell(Double requestedJ, Double actualJ) { }
+
+    record Passage(String train, String route, double startS, double endS,
+                   double startM, double endM, double requestedConsumedJ, double requestedRegeneratedJ,
+                   double actualConsumedJ, double actualRegeneratedJ, Dwell dwell, boolean endsBeforeStop) {
+        double devConsumedJ() { return requestedConsumedJ - actualConsumedJ; }
+        double devRegeneratedJ() { return requestedRegeneratedJ - actualRegeneratedJ; }
+        boolean hasCompleteDwell() { return dwell != null && dwell.requestedJ != null && dwell.actualJ != null; }
+        Passage withBeforeDeparture(Dwell energy) {
+            return new Passage(train, route, startS, endS, startM, endM, requestedConsumedJ, requestedRegeneratedJ,
+                    actualConsumedJ, actualRegeneratedJ, energy, endsBeforeStop);
+        }
         boolean matches(String pattern, double expectedStartM, double expectedEndM, double durationS) {
             double remainingS = durationS - (endS - startS);
             return (route.equalsIgnoreCase(pattern) || train.equalsIgnoreCase(pattern)
@@ -422,18 +665,20 @@ public final class TrainLegGlobal {
         }
     }
 
-    private static final class Tick {
+    static final class Tick {
         String route;
         Double position;
         Double speed;
-        Double deltaW;
+        Double actualW;
+        Double requestedW;
 
         void set(String signal, String value) {
             switch (signal) {
                 case "electric_route_id" -> route = once(route, value);
                 case "electric_route_position_m" -> position = once(position, finite(value));
                 case "speed_mps" -> speed = once(speed, finite(value));
-                case "p_dev_W", "p_delta_W" -> deltaW = once(deltaW, finite(value));
+                case "p_req_W" -> requestedW = once(requestedW, finite(value));
+                case "p_W" -> actualW = once(actualW, finite(value));
                 default -> throw new IllegalArgumentException("Unexpected signal: " + signal);
             }
         }

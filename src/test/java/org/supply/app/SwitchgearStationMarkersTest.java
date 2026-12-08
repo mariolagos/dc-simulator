@@ -31,7 +31,7 @@ public class SwitchgearStationMarkersTest {
         GridPreprocessor.main(new String[]{input.toString(),output.toString()});
         Path workbook=root.resolve("track.xlsx");try(Workbook book=new XSSFWorkbook()) {sheet(book,"AD",false);sheet(book,"DA",true);try(var o=Files.newOutputStream(workbook)){book.write(o);}}
         var grid=ConfigFactory.parseFile(output.toFile());var routes=ConfigFactory.parseFile(root.resolve("case_routes_generated.conf").toFile());
-        var settings=ConfigFactory.parseString("dcsim.track.route_data_excel=\"track.xlsx\"\nreport.graphical-timetable {enabled=true, base-route { id=AD, sections=[\"101\",\"102\"] }}");
+        var settings=ConfigFactory.parseString("dcsim.track.route_data_excel=\"track.xlsx\"\nreport.graphical-timetable {enabled=true, show-electrical-objects=true, base-route { id=AD, sections=[\"101\",\"102\"] }}");
         var scenario=settings.withFallback(grid).withFallback(routes).resolve();var dcsim=scenario.getConfig("dcsim");
         var track=new TrackConfigLoader().load(dcsim,root.resolve("run.conf"));var gridModel=new GridModelLoader().load(dcsim);
         var network=new CalculationNetworkBuilder(new DefaultTrackTransformService(track)).buildBase(gridModel);

@@ -306,6 +306,12 @@ final class ReportWorkbookWriter {
                     ));
                 }
 
+                if (train.pReqW != null && train.pReqW < 0
+                        && train.pDeltaW != null && train.pDeltaW < -MIN_REGEN_LIMITATION_W) {
+                    deviations.add(new RawDeviation(DeviationType.REGEN_LIMITATION,
+                            trainId, timeS, train, train.uV, -train.pDeltaW));
+                }
+
                 if (train.pDeltaW != null
                         && train.pDeltaW > MIN_POWER_DEFICIT_W) {
                     deviations.add(new RawDeviation(
@@ -367,7 +373,10 @@ final class ReportWorkbookWriter {
         writeThresholdRow(sheet, 1, "min_power_deficit_W",
                 MIN_POWER_DEFICIT_W,
                 "POWER_DEFICIT when p_dev_W is above this value");
-        writeThresholdRow(sheet, 2, "max_event_gap_s",
+        writeThresholdRow(sheet, 2, "min_regen_limitation_W",
+                MIN_REGEN_LIMITATION_W,
+                "REGEN_LIMITATION when p_req_W < 0 and p_dev_W is below the negative of this value");
+        writeThresholdRow(sheet, 3, "max_event_gap_s",
                 MAX_EVENT_GAP_S,
                 "Largest time gap merged into one deviation period");
         sheet.autoSizeColumn(0);
@@ -397,7 +406,7 @@ final class ReportWorkbookWriter {
                 "start_time_s", "end_time_s", "duration_s",
                 "start_position_m", "end_position_m",
                 "start_route_position_m", "end_route_position_m",
-                "min_voltage_V", "max_power_deficit_W", "sample_count"
+                "min_voltage_V", "max_power_deficit_W", "sample_count", "max_regen_limitation_W"
         };
         writeHeader(sheet, headers);
 
@@ -418,6 +427,7 @@ final class ReportWorkbookWriter {
             setNumericCell(row, 11, period.minVoltageV);
             setNumericCell(row, 12, period.maxPowerDeficitW);
             row.createCell(13).setCellValue(period.sampleCount);
+            setNumericCell(row, 14, period.maxRegenLimitationW);
         }
 
         sheet.createFreezePane(0, 1);
@@ -431,7 +441,8 @@ final class ReportWorkbookWriter {
         String[] headers = {
                 "section_id", "track_id", "period_count",
                 "total_duration_s", "min_voltage_V",
-                "max_power_deficit_W", "affected_trains"
+                "max_power_deficit_W", "affected_trains", "max_regen_limitation_W",
+                "regen_limitation_period_count", "regen_limitation_duration_s"
         };
         writeHeader(sheet, headers);
 
@@ -461,6 +472,9 @@ final class ReportWorkbookWriter {
             setNumericCell(row, 4, sector.minVoltageV);
             setNumericCell(row, 5, sector.maxPowerDeficitW);
             row.createCell(6).setCellValue(String.join(", ", sector.trainIds));
+            setNumericCell(row, 7, sector.maxRegenLimitationW);
+            row.createCell(8).setCellValue(sector.regenLimitationPeriodCount);
+            row.createCell(9).setCellValue(sector.regenLimitationDurationS);
         }
 
         sheet.createFreezePane(0, 1);
