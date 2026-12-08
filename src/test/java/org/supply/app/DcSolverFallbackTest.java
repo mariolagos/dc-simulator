@@ -32,7 +32,7 @@ public class DcSolverFallbackTest {
         assertAllocation(
                 -800_000.0,
                 600_000.0,
-                -800_000.0,
+                -expectedBrakePowerAtLimit(600_000.0),
                 600_000.0
         );
     }
@@ -48,7 +48,7 @@ public class DcSolverFallbackTest {
     }
 
     @Test
-    public void regenerationCurtailmentDoesNotReduceMotoringPower() {
+    public void receptiveNetworkAcceptsRegenerationWithoutReducingMotoringPower() {
         CalculationNetwork network =
                 twoTrainNetwork(
                         -600_000.0,
@@ -78,8 +78,10 @@ public class DcSolverFallbackTest {
         double allocatedBrakeW =
                 result.allocatedPowersW().get("TrainBrake");
 
-        assertTrue(allocatedBrakeW < 0.0);
-        assertTrue(allocatedBrakeW > -600_000.0);
+        assertEquals(-600_000.0, allocatedBrakeW, 0.1);
+        assertTrue(terminalVoltage(result, "train_Brake_F", "train_Brake_R")
+                < SYSTEM_PARAMETERS.uMaxV());
+        assertPowerBalance(result, network);
     }
 
 
@@ -139,8 +141,39 @@ public class DcSolverFallbackTest {
         assertEquals(
                 expectedBrakeW,
                 result.allocatedPowersW().get("TrainBrake"),
-                1_000.0
+                0.1
         );
+        if (expectedBrakeW > requestedBrakeW) {
+            assertEquals(SYSTEM_PARAMETERS.uMaxV(),
+                    terminalVoltage(result, "train_Brake_F", "train_Brake_R"), 1e-3);
+        }
+        assertPowerBalance(result, network);
+    }
+
+    /** Independent two-wire circuit calculation, with the diode station blocked. */
+    private double expectedBrakePowerAtLimit(double motorPowerW) {
+        double limitV = SYSTEM_PARAMETERS.uMaxV();
+        double loopResistanceOhm = 0.04 + 0.04;
+        double motorVoltageV = (limitV + Math.sqrt(limitV * limitV
+                - 4.0 * loopResistanceOhm * motorPowerW)) / 2.0;
+        return limitV * motorPowerW / motorVoltageV;
+    }
+
+    private static double terminalVoltage(DcSolver.SolveResult result, String feeding, String returning) {
+        return result.networkResult().voltages().get(feeding).asDouble()
+                - result.networkResult().voltages().get(returning).asDouble();
+    }
+
+    private static void assertPowerBalance(DcSolver.SolveResult result, CalculationNetwork network) {
+        double sourceV = terminalVoltage(result, "F1", "R1");
+        double sourcePowerW = sourceV * Math.max(0.0, (750.0 - sourceV) / 0.1);
+        double lossesW = 0.0;
+        for (CalculationBranch branch : network.branches()) {
+            double voltageV = terminalVoltage(result, branch.fromNodeId(), branch.toNodeId());
+            lossesW += voltageV * voltageV / branch.resistanceOhm().asDouble();
+        }
+        double trainsW = result.allocatedPowersW().values().stream().mapToDouble(Double::doubleValue).sum();
+        assertEquals(trainsW + lossesW, sourcePowerW, 0.1);
     }
 
     private CalculationNetwork twoTrainNetwork(
@@ -262,28 +295,16 @@ public class DcSolverFallbackTest {
     }
 
     @Test
-    public void reportsRegenerativeCurrentFromVoltageDependentCharacteristic() {
-
+    public void reportsCurrentFromAlreadyResolvedRegenerativePower() {
         double terminalVoltageV = 872.738;
-        double requestedPowerW = -900_000.0;
+        double allocatedPowerW = -503_800.0;
+        double currentA = DcSolver.trainCurrentA(SYSTEM_PARAMETERS, allocatedPowerW, terminalVoltageV);
+        assertEquals(allocatedPowerW / terminalVoltageV, currentA, 1e-9);
+        assertEquals(allocatedPowerW, terminalVoltageV * currentA, 1e-6);
 
-        double currentA =
-                DcSolver.trainCurrentA(
-                        SYSTEM_PARAMETERS,
-                        requestedPowerW,
-                        terminalVoltageV
-                );
-
-        assertEquals(
-                -577.3,
-                currentA,
-                0.1
-        );
-
-        assertEquals(
-                -503_800.0,
-                terminalVoltageV * currentA,
-                100.0
-        );
+        // A voltage-limited train still injects its locally resolved power at U_max.
+        double limitV = SYSTEM_PARAMETERS.uMaxV();
+        assertEquals(-600_000.0, limitV * DcSolver.trainCurrentA(
+                SYSTEM_PARAMETERS, -600_000.0, limitV), 1e-6);
     }
 }

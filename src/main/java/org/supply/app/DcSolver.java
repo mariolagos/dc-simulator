@@ -32,7 +32,6 @@ import org.supply.track.LoadedTrackModel;
 import org.supply.track.TrackConfigLoader;
 import org.supply.track.TrackTransformService;
 import org.supply.solver.model.CalculationTrainLoad;
-import org.supply.solver.model.RegenerativeTrainElement;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1170,12 +1169,8 @@ public final class DcSolver {
     static double trainCurrentA(SystemParameters systemParameters, double allocatedPowerW,
                                 double terminalVoltageV, Double iTrainMaxA, TrainCurrentCurve currentCurve) {
         if (allocatedPowerW < 0.0) {
-            return -RegenerativeTrainElement.regenerativeCurrentA(
-                    allocatedPowerW,
-                    terminalVoltageV,
-                    850.0,
-                    systemParameters.uMaxV()
-            );
+            // The network solver already resolved the local hard voltage limit.
+            return allocatedPowerW / terminalVoltageV;
         }
 
         TrainLoadElement load =
@@ -1266,74 +1261,13 @@ public final class DcSolver {
         )) {
             return new SolveResult(
                     result,
-                    requestedPowersW
+                    allocatedPowers(requestedPowersW, result)
             );
         }
 
-        double feasibleAlpha = 0.0;
-        double infeasibleAlpha = 1.0;
-
-        SingleTimestepSolver.NetworkResult feasibleResult =
-                solveWithRetry(
-                        systemParameters, timestepSolver,
-                        timestepNetwork,
-                        scaledRegenerationOnly(
-                                requestedPowersW,
-                                0.0
-                        ),
-                        previousVoltages
-                );
-
-        if (!isAcceptable(
-                systemParameters,
-                timestepNetwork,
-                feasibleResult
-        )) {
-            throw new IllegalStateException(
-                    "DC network is not solvable even with zero regenerative train power"
-            );
-        }
-
-        for (int i = 0; i < 30; i++) {
-            double alpha =
-                    0.5 * (feasibleAlpha + infeasibleAlpha);
-
-            Map<String, Double> candidatePowersW =
-                    scaledRegenerationOnly(
-                            requestedPowersW,
-                            alpha
-                    );
-
-            SingleTimestepSolver.NetworkResult candidateResult =
-                    solveWithRetry(
-                            systemParameters, timestepSolver,
-                            timestepNetwork,
-                            candidatePowersW,
-                            previousVoltages
-                    );
-
-            if (isAcceptable(
-                    systemParameters,
-                    timestepNetwork,
-                    candidateResult
-            )) {
-                feasibleAlpha = alpha;
-                feasibleResult = candidateResult;
-            } else {
-                infeasibleAlpha = alpha;
-            }
-        }
-
-        Map<String, Double> feasiblePowersW =
-                scaledRegenerationOnly(
-                        requestedPowersW,
-                        feasibleAlpha
-                );
-
-        return new SolveResult(
-                feasibleResult,
-                feasiblePowersW
-        );
+        throw new IllegalStateException(
+                "DC network did not converge with local regenerative voltage limits; "
+                        + "global regeneration scaling is disabled");
     }
 
     private static SingleTimestepSolver.NetworkResult solveWithRetry(
@@ -1371,47 +1305,10 @@ public final class DcSolver {
         return result;
     }
 
-    private static Map<String, Double> scaledRegenerationOnly(
-            Map<String, Double> requestedPowersW,
-            double alpha
-    ) {
-        Map<String, Double> result =
-                new LinkedHashMap<>();
-
-        for (Map.Entry<String, Double> entry :
-                requestedPowersW.entrySet()) {
-
-            double powerW = entry.getValue();
-
-            result.put(
-                    entry.getKey(),
-                    powerW < 0.0
-                            ? alpha * powerW
-                            : powerW
-            );
-        }
-
-        return result;
+    private static Map<String, Double> allocatedPowers(Map<String, Double> requests,
+            SingleTimestepSolver.NetworkResult result) {
+        Map<String, Double> allocated = new LinkedHashMap<>(requests);
+        allocated.putAll(result.regenerativePowersW());
+        return allocated;
     }
-
-    private static Map<String, Double> scaledPowers(
-            Map<String, Double> requestedPowersW,
-            double alpha
-    ) {
-        Map<String, Double> result =
-                new LinkedHashMap<>();
-
-        for (Map.Entry<String, Double> entry :
-                requestedPowersW.entrySet()) {
-
-            result.put(
-                    entry.getKey(),
-                    alpha * entry.getValue()
-            );
-        }
-
-        return result;
-    }
-
-
 }

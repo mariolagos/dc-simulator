@@ -31,6 +31,19 @@ public final class SingleTimestepSolver {
             int maxIterations,
             double toleranceV
     ) {
+        if (requestedPowerW < 0.0) {
+            List<CalculationTrainLoad> loads = new ArrayList<>(baseNetwork.trainLoads());
+            loads.removeIf(load -> load.trainId().equals(trainId));
+            loads.add(new CalculationTrainLoad(trainId, feedingNodeId, returnNodeId,
+                    Real.fromDouble(requestedPowerW)));
+            CalculationNetwork network = new CalculationNetwork(baseNetwork.nodes(),
+                    baseNetwork.branches(), loads, baseNetwork.elements());
+            NetworkResult result = solve(network, referenceNodeId,
+                    Map.of(trainId, requestedPowerW), maxIterations, toleranceV);
+            double voltageV = result.voltages().containsKey(feedingNodeId)
+                    ? voltageBetween(result.voltages(), feedingNodeId, returnNodeId) : Double.NaN;
+            return new Result(result.voltages(), voltageV, result.iterations(), result.converged());
+        }
         double voltageGuessV = initialVoltageV;
         Map<String, Real> voltages = null;
 
@@ -105,28 +118,16 @@ public final class SingleTimestepSolver {
             double voltageV =
                     voltageGuessByTrain.get(load.trainId());
 
-            if (requestedPowerW < 0.0) {
-                elements.add(new RegenerativeTrainElement(
-                        load.trainId(),
-                        load.feedingNodeId(),
-                        load.returnNodeId(),
-                        requestedPowerW,
-                        voltageV,
-                        850.0,
-                        systemParameters.uMaxV()
-                ));
-            } else {
-                elements.add(new TrainLoadElement(
-                        load.trainId(),
-                        load.feedingNodeId(),
-                        load.returnNodeId(),
-                        requestedPowerW,
-                        voltageV,
-                        systemParameters,
-                        load.iTrainMaxA(),
-                        load.currentCurve()
-                ));
-            }
+            elements.add(new TrainLoadElement(
+                    load.trainId(),
+                    load.feedingNodeId(),
+                    load.returnNodeId(),
+                    requestedPowerW,
+                    voltageV,
+                    systemParameters,
+                    load.iTrainMaxA(),
+                    load.currentCurve()
+            ));
         }
 
         return new CalculationNetwork(
@@ -157,8 +158,12 @@ public final class SingleTimestepSolver {
     public record NetworkResult(
             Map<String, Real> voltages,
             int iterations,
-            boolean converged
+            boolean converged,
+            Map<String, Double> regenerativePowersW
     ) {
+        public NetworkResult(Map<String, Real> voltages, int iterations, boolean converged) {
+            this(voltages, iterations, converged, Map.of());
+        }
     }
 
     public NetworkResult solve(
@@ -186,6 +191,11 @@ public final class SingleTimestepSolver {
             double toleranceV,
             Map<String, Real> initialVoltages
     ) {
+        if (baseNetwork.trainLoads().stream().anyMatch(load ->
+                requestedPowersW.getOrDefault(load.trainId(), load.pReqW().asDouble()) < 0.0)) {
+            return LocalRegenerationSolver.solve(systemParameters, baseNetwork, referenceNodeId,
+                    requestedPowersW, maxIterations, toleranceV, initialVoltages);
+        }
         Map<String, Double> voltageGuessByTrain =
                 initialVoltageGuesses(
                         baseNetwork,
@@ -253,12 +263,7 @@ public final class SingleTimestepSolver {
                 double oldVoltageV =
                         voltageGuessByTrain.get(load.trainId());
 
-                // Use the limiting voltage as the iteration target for a small
-                // numerical overshoot. Keep the solved node voltages unchanged.
-                double iterationTargetV = iterationVoltageTarget(
-                        oldVoltageV, newVoltageV,
-                        requestedPowersW.getOrDefault(load.trainId(), load.pReqW().asDouble()),
-                        toleranceV);
+                double iterationTargetV = newVoltageV;
 
                 maxVoltageChangeV =
                         Math.max(
@@ -297,43 +302,12 @@ public final class SingleTimestepSolver {
     }
 
 
-    /** Boundary handling is numerical only; the physical current law is unchanged. */
-    private double iterationVoltageTarget(double guessV, double solvedV,
-                                          double requestedPowerW, double toleranceV) {
-        double maxV = systemParameters.uMaxV();
-        if (requestedPowerW < 0.0 && guessV < maxV
-                && solvedV >= maxV && solvedV - maxV <= 2.0 * toleranceV) {
-            return maxV;
-        }
-        return solvedV;
-    }
-
     private Map<String, Double> initialVoltageGuesses(
-            CalculationNetwork network,
-            Map<String, Double> requestedPowersW
-    ) {
-        Map<String, Double> guesses =
-                new java.util.LinkedHashMap<>();
-
+            CalculationNetwork network, Map<String, Double> requestedPowersW) {
+        Map<String, Double> guesses = new java.util.LinkedHashMap<>();
         for (CalculationTrainLoad load : network.trainLoads()) {
-
-            double requestedPowerW =
-                    requestedPowersW.getOrDefault(
-                            load.trainId(),
-                            load.pReqW().asDouble()
-                    );
-
-            double initialVoltageV =
-                    requestedPowerW < 0.0
-                            ? 850.0
-                            : systemParameters.uNominalV();
-
-            guesses.put(
-                    load.trainId(),
-                    initialVoltageV
-            );
+            guesses.put(load.trainId(), systemParameters.uNominalV());
         }
-
         return guesses;
     }
 

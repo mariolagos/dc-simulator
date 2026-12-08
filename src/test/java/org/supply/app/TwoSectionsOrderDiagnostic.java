@@ -164,6 +164,9 @@ public final class TwoSectionsOrderDiagnostic {
             var a=solve(old,oldNetwork,oldPrevious);var b=solve(newer,newNetwork,newPrevious);var c=solve(newer,ordered,orderedPrevious);
             for(var sample:entry.getValue()) {
                 String train=sample.train().trainId();double av=a.trainVoltages().get(train),bv=b.trainVoltages().get(train),cv=c.trainVoltages().get(train);
+                if (Math.abs(av-bv)>1e-3 || Math.abs(av-cv)>1e-3)
+                    throw new AssertionError("Network ordering changes voltage at " + entry.getKey()
+                            + " s for " + train + ": " + av + ", " + bv + ", " + cv);
                 if(Double.isNaN(firstDifference)&&Math.abs(av-bv)>1)firstDifference=entry.getKey();
                 maxOrderedDifference=Math.max(maxOrderedDifference,Math.abs(av-cv));
                 maxOldReplayDifference=Math.max(maxOldReplayDifference,Math.abs(av-sample.oldU()));maxNewReplayDifference=Math.max(maxNewReplayDifference,Math.abs(bv-sample.newU()));
@@ -172,64 +175,39 @@ public final class TwoSectionsOrderDiagnostic {
             oldPrevious=a.previous();newPrevious=b.previous();orderedPrevious=c.previous();lastOld=oldNetwork;lastNew=newNetwork;lastOrdered=ordered;
         }
         var coldOld=solve(old,lastOld,Map.of());var coldNew=solve(newer,lastNew,Map.of());var coldOrdered=solve(newer,lastOrdered,Map.of());
+        for (String train : coldOld.trainVoltages().keySet()) {
+            double u = coldOld.trainVoltages().get(train);
+            if (Math.abs(u-coldNew.trainVoltages().get(train))>1e-3
+                    || Math.abs(u-coldOrdered.trainVoltages().get(train))>1e-3)
+                throw new AssertionError("Cold-start network ordering changes voltage for " + train);
+        }
         String summary="Structurally equivalent networks and train attachments at all "+times.size()+" timesteps.\n"
                 +"First replayed voltage difference >1 V: "+firstDifference+" s\n"
                 +"Maximum difference after restoring original node/branch order: "+maxOrderedDifference+" V\n"
-                +"Maximum replay difference vs recorded original: "+maxOldReplayDifference+" V\n"
-                +"Maximum replay difference vs recorded objects: "+maxNewReplayDifference+" V\n"
+                +"Maximum difference vs historical original (previous solver): "+maxOldReplayDifference+" V\n"
+                +"Maximum difference vs historical objects (previous solver): "+maxNewReplayDifference+" V\n"
                 +"Cold final step original: "+coldOld.trainVoltages()+"\nCold final step objects: "+coldNew.trainVoltages()+"\nCold final step objects/original order: "+coldOrdered.trainVoltages()+"\n";
         orderExperiment(output,old,newer,lastOld,lastNew);
         Files.writeString(output.resolve("voltage-comparison.csv"),table);Files.writeString(output.resolve("summary.txt"),summary);
         System.out.print(summary);System.out.println("Diagnostics: "+output.toAbsolutePath());
     }
-    // Diagnostic replay uses production stamping and linear solving. Reflection keeps production unchanged.
-    private static void trace(Path output,String label,Infra infra,CalculationNetwork base) throws Exception {
-        var solver=new SingleTimestepSolver(infra.parameters(),new LinearSystemSolver());
-        var initial=SingleTimestepSolver.class.getDeclaredMethod("initialVoltageGuesses",CalculationNetwork.class,Map.class);
-        var loads=SingleTimestepSolver.class.getDeclaredMethod("withTrainLoads",CalculationNetwork.class,Map.class,Map.class);
-        initial.setAccessible(true);loads.setAccessible(true);
-        var targetMethod=SingleTimestepSolver.class.getDeclaredMethod("iterationVoltageTarget",
-                double.class,double.class,double.class,double.class);
-        targetMethod.setAccessible(true);
-        Map<String,Double> powers=new HashMap<>();for(var l:base.trainLoads())powers.put(l.trainId(),l.pReqW().asDouble());
-        @SuppressWarnings("unchecked") Map<String,Double> guesses=(Map<String,Double>)initial.invoke(solver,base,powers);
-        Map<String,Real> previous=Map.of(),voltages=Map.of();boolean converged=false;int iterations=0;
-        StringBuilder csv=new StringBuilder("iteration,train_id,guess_V,solved_V,change_V,regen_mode,regen_current_guess_A,diode_states,event\n");
-        for(int i=1;i<=200;i++) {
-            iterations=i;StringJoiner states=new StringJoiner(";");
-            for(var e:base.elements())if(e instanceof DiodeSubstationElement d) {
-                Real f=previous.get(d.feedingNodeId()),r=previous.get(d.returnNodeId());
-                states.add(d.id()+":"+(f!=null&&r!=null&&f.asDouble()-r.asDouble()>d.emfV().asDouble()+1e-3?"BLOCKED":"CONDUCTING"));
-            }
-            var network=(CalculationNetwork)loads.invoke(solver,base,powers,guesses);
-            var system=new AdmittanceSystemBuilder().build(network,infra.parameters().referenceNodeId(),List.of(),previous);
-            boolean regenerationOff = false;
-            for (var load : base.trainLoads()) {
-                if (powers.get(load.trainId()) < 0.0
-                        && guesses.get(load.trainId()) >= infra.parameters().uMaxV()) regenerationOff = true;
-            }
-            if (regenerationOff) dumpMatrixProbe(output, label, i, system);
-            try { voltages=new LinearSystemSolver().solveVoltages(system); }
-            catch(IllegalArgumentException ex) {
-                if(!ex.getMessage().startsWith("Singular admittance matrix"))throw ex;
-                csv.append(i+",,,,,,,"+states+",SINGULAR\n");voltages=previous;break;
-            }
-            double max=0;Map<String,Double> next=new LinkedHashMap<>();
-            for(var l:base.trainLoads()) {
-                double guess=guesses.get(l.trainId()),u=voltages.get(l.feedingNodeId()).asDouble()-voltages.get(l.returnNodeId()).asDouble();
-                double target=(double)targetMethod.invoke(solver,guess,u,powers.get(l.trainId()),1e-3);
-                max=Math.max(max,Math.abs(target-guess));next.put(l.trainId(),guess+0.1*(target-guess));
-                double requested=powers.get(l.trainId());String mode=requested>=0?"LOAD":guess<850?"CONSTANT_POWER":guess>=infra.parameters().uMaxV()?"OFF":"DROOP";
-                double current=requested<0?RegenerativeTrainElement.regenerativeCurrentA(requested,guess,850,infra.parameters().uMaxV()):0;
-                csv.append(String.format(Locale.ROOT,"%d,%s,%.17g,%.17g,%.17g,%s,%.17g,%s,ITERATION%n",i,l.trainId(),guess,u,u-guess,mode,current,states));
-            }
-            if(max<=1e-3){converged=true;break;}guesses=next;previous=voltages;
+    /** Records the production result; no private iteration algorithm is replayed. */
+    private static void writeSolution(Path output, String label, Infra infra,
+                                      CalculationNetwork network) throws Exception {
+        Map<String, Double> powers = new LinkedHashMap<>();
+        for (var load : network.trainLoads()) powers.put(load.trainId(), load.pReqW().asDouble());
+        var result = DcSolver.solveWithFallback(infra.parameters(), network, powers, Map.of());
+        StringBuilder csv = new StringBuilder("train_id,u_V,p_req_W,p_W,i_A,iterations,converged\n");
+        for (var load : network.trainLoads()) {
+            double u = result.networkResult().voltages().get(load.feedingNodeId()).asDouble()
+                    - result.networkResult().voltages().get(load.returnNodeId()).asDouble();
+            double allocated = result.allocatedPowersW().get(load.trainId());
+            double current = DcSolver.trainCurrentA(infra.parameters(), allocated, u);
+            csv.append(String.format(Locale.ROOT, "%s,%.12g,%.12g,%.12g,%.12g,%d,%s%n",
+                    load.trainId(), u, powers.get(load.trainId()), allocated, current,
+                    result.networkResult().iterations(), result.networkResult().converged()));
         }
-        // Guard against drift in this test-only iteration replay.
-        var actual=solver.solve(base,infra.parameters().referenceNodeId(),powers,200,1e-3,Map.of());
-        if(actual.converged()!=converged||actual.iterations()!=iterations)throw new AssertionError("Iteration replay differs: "+label);
-        for(var entry:actual.voltages().entrySet())if(entry.getValue().asDouble()!=voltages.get(entry.getKey()).asDouble())throw new AssertionError("Voltage replay differs: "+label);
-        Files.writeString(output.resolve(label+"-iterations.csv"),csv);
+        Files.writeString(output.resolve(label + "-solution.csv"), csv);
     }
     private static void orderExperiment(Path output,Infra old,Infra newer,CalculationNetwork a,CalculationNetwork b) throws Exception {
         var variants=List.of(a,b,ordered(a,b,true,false),ordered(a,b,false,true),ordered(a,b,true,true));
@@ -242,64 +220,10 @@ public final class TwoSectionsOrderDiagnostic {
             var finalResult=DcSolver.solveWithFallback(infra.parameters(),network,powers,Map.of());
             var u=solve(infra,network,Map.of()).trainVoltages();
             report.append(names.get(i)+": raw_converged="+raw.converged()+", raw_iterations="+raw.iterations()+", final_U="+u+", allocated_W="+finalResult.allocatedPowersW()+"\n");
-            trace(output,names.get(i),infra,network);
+            writeSolution(output,names.get(i),infra,network);
         }
         Files.writeString(output.resolve("order-isolation.txt"),report);System.out.print(report);
     }
 
 
-    /** Test-only probe; production matrix and solver are left untouched. */
-    private static void dumpMatrixProbe(Path output, String label, int iteration,
-                                        AdmittanceSystem system) throws Exception {
-        int n = system.size(), ref = system.referenceNodeIndex();
-        double[][] a = new double[n - 1][n - 1];
-        double[] rhs = new double[n - 1];
-        StringBuilder matrix = new StringBuilder("row_node,col_node,conductance_S\n");
-        StringBuilder report = new StringBuilder("iteration=" + iteration + "\nreference="
-                + system.nodeIds().get(ref) + "\n");
-        int rr = 0;
-        double scale = 0.0, maxCurrent = 0.0;
-        for (int row = 0; row < n; row++) {
-            double j = system.currentVector()[row].asDouble();
-            maxCurrent = Math.max(maxCurrent, Math.abs(j));
-            report.append("current ").append(system.nodeIds().get(row)).append("=").append(j).append(" A\n");
-            for (int col = 0; col < n; col++) {
-                double g = system.conductanceMatrix()[row][col].asDouble();
-                matrix.append(system.nodeIds().get(row)).append(',').append(system.nodeIds().get(col))
-                        .append(',').append(Double.toString(g)).append('\n');
-            }
-            if (row == ref) continue;
-            int cc = 0;
-            for (int col = 0; col < n; col++) {
-                if (col == ref) continue;
-                double g = system.conductanceMatrix()[row][col].asDouble();
-                a[rr][cc++] = g;
-                scale = Math.max(scale, Math.abs(g));
-            }
-            rhs[rr++] = j;
-        }
-        report.append("max_abs_matrix_entry_S=").append(scale).append("\nmax_abs_current_A=")
-                .append(maxCurrent).append("\npivot,absolute_S,relative_to_matrix_scale\n");
-        for (int pivot = 0; pivot < a.length; pivot++) {
-            int best = pivot;
-            for (int row = pivot + 1; row < a.length; row++)
-                if (Math.abs(a[row][pivot]) > Math.abs(a[best][pivot])) best = row;
-            double magnitude = Math.abs(a[best][pivot]);
-            report.append(pivot).append(',').append(magnitude).append(',')
-                    .append(scale == 0.0 ? Double.NaN : magnitude / scale).append('\n');
-            if (magnitude < 1e-12) { report.append("PRODUCTION_SINGULAR_THRESHOLD\n"); break; }
-            double[] tmp = a[pivot]; a[pivot] = a[best]; a[best] = tmp;
-            double t = rhs[pivot]; rhs[pivot] = rhs[best]; rhs[best] = t;
-            for (int row = pivot + 1; row < a.length; row++) {
-                double factor = a[row][pivot] / a[pivot][pivot];
-                if (factor == 0.0) continue;
-                a[row][pivot] = 0.0;
-                for (int col = pivot + 1; col < a.length; col++) a[row][col] -= factor * a[pivot][col];
-                rhs[row] -= factor * rhs[pivot];
-            }
-        }
-        String prefix = label + "-off-" + iteration;
-        Files.writeString(output.resolve(prefix + "-matrix.csv"), matrix);
-        Files.writeString(output.resolve(prefix + "-pivots.txt"), report);
-    }
 }
