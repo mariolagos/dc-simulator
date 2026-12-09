@@ -48,9 +48,21 @@ public final class SystemParametersLoader {
                 required(values, "u_cutoff_V"),
                 required(values, "u_max_V"),
                 required(values, "i_train_max_A"),
-                required(values, "p_train_max_W"),
-                required(values, "p_allow_W")
+                maximumPowerW(values),
+                required(values, "p_allow_W"),
+                "R1",
+                values.get("p_min_W")
         );
+    }
+
+    private static double maximumPowerW(Map<String, Double> values) {
+        if (values.containsKey("p_max_W")) {
+            double maximum = values.get("p_max_W");
+            if (values.containsKey("p_train_max_W") && maximum != values.get("p_train_max_W"))
+                throw new IllegalArgumentException("Conflicting p_max_W and p_train_max_W");
+            return maximum;
+        }
+        return required(values, "p_train_max_W");
     }
 
     private static double required(Map<String, Double> values, String key) {

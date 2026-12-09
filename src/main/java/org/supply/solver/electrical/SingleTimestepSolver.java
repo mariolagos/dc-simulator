@@ -31,6 +31,7 @@ public final class SingleTimestepSolver {
             int maxIterations,
             double toleranceV
     ) {
+        requestedPowerW = org.supply.domain.TrainPowerLimits.system(systemParameters).limit(requestedPowerW);
         if (requestedPowerW < 0.0) {
             List<CalculationTrainLoad> loads = new ArrayList<>(baseNetwork.trainLoads());
             loads.removeIf(load -> load.trainId().equals(trainId));
@@ -191,6 +192,24 @@ public final class SingleTimestepSolver {
             double toleranceV,
             Map<String, Real> initialVoltages
     ) {
+        Map<String, Double> limited = limitedPowers(systemParameters, baseNetwork, requestedPowersW);
+        return solveLimited(baseNetwork, referenceNodeId, limited, maxIterations, toleranceV, initialVoltages);
+    }
+
+    public static Map<String, Double> limitedPowers(SystemParameters parameters,
+            CalculationNetwork network, Map<String, Double> requests) {
+        Map<String, Double> limited = new java.util.LinkedHashMap<>(requests);
+        var defaults = org.supply.domain.TrainPowerLimits.system(parameters);
+        for (var load : network.trainLoads()) {
+            var bounds = load.powerLimits() == null ? defaults : load.powerLimits().withDefaults(defaults);
+            limited.put(load.trainId(), bounds.limit(requests.getOrDefault(load.trainId(), load.pReqW().asDouble())));
+        }
+        return limited;
+    }
+
+    private NetworkResult solveLimited(CalculationNetwork baseNetwork, String referenceNodeId,
+            Map<String, Double> requestedPowersW, int maxIterations, double toleranceV,
+            Map<String, Real> initialVoltages) {
         if (baseNetwork.trainLoads().stream().anyMatch(load ->
                 requestedPowersW.getOrDefault(load.trainId(), load.pReqW().asDouble()) < 0.0)) {
             return LocalRegenerationSolver.solve(systemParameters, baseNetwork, referenceNodeId,

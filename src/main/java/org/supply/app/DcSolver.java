@@ -10,6 +10,8 @@ import org.supply.loader.RouteFactory;
 import org.supply.loader.RunSampleLoader;
 import org.supply.loader.SystemParametersFactory;
 import org.supply.loader.TrainCurrentLimitFactory;
+import org.supply.loader.TrainPowerLimitFactory;
+import org.supply.domain.TrainPowerLimits;
 import org.supply.math.Real;
 import org.supply.model.GridModel;
 import org.supply.solver.build.CalculationNetworkBuilder;
@@ -95,6 +97,7 @@ public final class DcSolver {
                     routes,
                     new TrainCurrentLimitFactory().buildForStudy(solverContext.dcsim(),
                             solverContext.systemParameters().iMaxA()),
+                    new TrainPowerLimitFactory().buildForStudy(solverContext.dcsim(), solverContext.systemParameters()),
                     resultIntervalSec(solverContext.dcsim())
             );
         }
@@ -150,6 +153,7 @@ public final class DcSolver {
             Path runCsv,
             List<Route> routes,
             TrainCurrentLimitFactory.Limits currentLimits,
+            Map<String, TrainPowerLimits> powerLimits,
             double resultIntervalSec
     ) throws Exception {
 
@@ -160,7 +164,13 @@ public final class DcSolver {
                 new TrainPositionFactory(trackTransform);
 
         TrainNodeInserter trainNodeInserter =
-                new TrainNodeInserter(systemParameters, routes, currentLimits.maxima(), currentLimits.curves());
+                new TrainNodeInserter(systemParameters, routes, currentLimits.maxima(), currentLimits.curves(), powerLimits);
+
+        powerLimits.forEach((id, bounds) -> {
+            writer.signalRow(null, "TRAIN", id, "p_max_W", bounds.pMaxW(), "W", "STATIC", null, "Effective terminal power limit");
+            if (bounds.pMinW() != null)
+                writer.signalRow(null, "TRAIN", id, "p_min_W", bounds.pMinW(), "W", "STATIC", null, "Effective terminal power limit");
+        });
 
         currentLimits.curves().forEach((id, curve) -> writer.signalRow(null, "TRAIN", id,
                 "i_train_limit_curve", curve.describe(), "V:A", "STATIC", null, "Effective traction current curve"));
@@ -1240,6 +1250,7 @@ public final class DcSolver {
             Map<String, Double> requestedPowersW,
             Map<String, Real> previousVoltages
     ) {
+        requestedPowersW = SingleTimestepSolver.limitedPowers(systemParameters, timestepNetwork, requestedPowersW);
         SingleTimestepSolver timestepSolver =
                 new SingleTimestepSolver(
                         systemParameters,

@@ -10,8 +10,16 @@ public record SystemParameters(
         double iMaxA,
         double pTrainMaxW,
         double pAllowW,
-        String referenceNodeId
+        String referenceNodeId,
+        Double pTrainMinW
 ) {
+    public SystemParameters {
+        new TrainPowerLimits(pTrainMaxW, pTrainMinW);
+    }
+    public SystemParameters(double uNominalV, double uMinV, double uCutoffV, double uMaxV,
+            double iMaxA, double pTrainMaxW, double pAllowW, String referenceNodeId) {
+        this(uNominalV, uMinV, uCutoffV, uMaxV, iMaxA, pTrainMaxW, pAllowW, referenceNodeId, null);
+    }
     public SystemParameters(
             double uNominalV,
             double uMinV,
@@ -34,6 +42,9 @@ public record SystemParameters(
     }
 
     public void saveStaticData(LongTableWriter writer) {
+        writer.signalRow(null, "SYSTEM", "DC", "p_max_W", pTrainMaxW, "W", "STATIC", null, null);
+        if (pTrainMinW != null)
+            writer.signalRow(null, "SYSTEM", "DC", "p_min_W", pTrainMinW, "W", "STATIC", null, null);
         writer.signalRow(
                 null,
                 "SYSTEM",

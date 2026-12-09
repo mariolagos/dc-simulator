@@ -54,6 +54,10 @@ public final class NetworkInputCsvWriter {
             writeParameter(writer, "u_cutoff_V", grid.getDouble("u_cutoff_V"));
             writeParameter(writer, "u_max_V", grid.getDouble("u_max_V"));
             writeParameter(writer, "i_train_max_A", grid.getDouble("i_train_max_A"));
+            if (grid.hasPathOrNull("p_max_W") || grid.hasPathOrNull("p_train_max_W"))
+                writeParameter(writer, "p_max_W", org.supply.loader.SystemParametersFactory.maximumPowerW(grid));
+            if (grid.hasPathOrNull("p_min_W")) writeParameter(writer, "p_min_W", grid.getDouble("p_min_W"));
+            if (grid.hasPath("p_allow_W")) writeParameter(writer, "p_allow_W", grid.getDouble("p_allow_W"));
         }
     }
 

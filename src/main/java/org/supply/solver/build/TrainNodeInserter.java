@@ -14,6 +14,7 @@ public final class TrainNodeInserter {
     private static final double EPS = 1e-9;
 
     private final SystemParameters systemParameters;
+    private final Map<String, org.supply.domain.TrainPowerLimits> powerLimitsByTrain;
     private final Map<String, Double> currentLimitsByTrain;
     private final Map<String, TrainCurrentCurve> currentCurvesByTrain;
     private final Map<String, Route> routesById;
@@ -35,6 +36,13 @@ public final class TrainNodeInserter {
     public TrainNodeInserter(SystemParameters systemParameters, List<Route> routes,
                              Map<String, Double> currentLimitsByTrain,
                              Map<String, TrainCurrentCurve> currentCurvesByTrain) {
+        this(systemParameters, routes, currentLimitsByTrain, currentCurvesByTrain, Map.of());
+    }
+
+    public TrainNodeInserter(SystemParameters systemParameters, List<Route> routes,
+            Map<String, Double> currentLimitsByTrain, Map<String, TrainCurrentCurve> currentCurvesByTrain,
+            Map<String, org.supply.domain.TrainPowerLimits> powerLimitsByTrain) {
+        this.powerLimitsByTrain = Map.copyOf(powerLimitsByTrain);
         this.currentCurvesByTrain = Map.copyOf(currentCurvesByTrain);
         this.currentLimitsByTrain = Map.copyOf(currentLimitsByTrain);
         this.currentLimitsByTrain.forEach((id, limit) -> {
@@ -184,7 +192,8 @@ public final class TrainNodeInserter {
                     returnNodeId,
                     train.pReqW(),
                     currentLimitsByTrain.get(train.trainId()),
-                    currentCurvesByTrain.get(train.trainId())
+                    currentCurvesByTrain.get(train.trainId()),
+                    powerLimitsByTrain.get(train.trainId())
             ));
         }
 

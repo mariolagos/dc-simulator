@@ -149,6 +149,9 @@ public final class DcCheck {
                 : stage("Train current limits", errors, detail,
                 () -> new TrainCurrentLimitFactory().buildForStudy(context.dcsim(), parameters.iMaxA()));
 
+        if (parameters != null) stage("Train power limits", errors, detail,
+                () -> new org.supply.loader.TrainPowerLimitFactory().buildForStudy(context.dcsim(), parameters));
+
         TrackTransformService transform = track == null ? null : new DefaultTrackTransformService(track);
         CalculationNetwork network = null;
         if (grid != null && transform != null) {

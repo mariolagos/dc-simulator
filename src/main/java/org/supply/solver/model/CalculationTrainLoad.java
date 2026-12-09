@@ -9,8 +9,13 @@ public record CalculationTrainLoad(
         String returnNodeId,
         Real pReqW,
         Double iTrainMaxA,
-        TrainCurrentCurve currentCurve
+        TrainCurrentCurve currentCurve,
+        org.supply.domain.TrainPowerLimits powerLimits
 ) {
+    public CalculationTrainLoad(String trainId, String feedingNodeId, String returnNodeId,
+            Real pReqW, Double iTrainMaxA, TrainCurrentCurve currentCurve) {
+        this(trainId, feedingNodeId, returnNodeId, pReqW, iTrainMaxA, currentCurve, null);
+    }
     public CalculationTrainLoad {
         if (currentCurve != null) iTrainMaxA = currentCurve.maximumA();
         if (iTrainMaxA != null && (!Double.isFinite(iTrainMaxA) || iTrainMaxA <= 0))

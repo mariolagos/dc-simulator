@@ -81,7 +81,7 @@ public final class ExcelGridReader {
     private Result compile() {
         Map<String,Object> parameters=new LinkedHashMap<>();
         for(var r:table("NetworkSettings","Parameter","Value","Unit")) {
-            String key=r.text("Parameter");if(!Set.of("u_nominal_V","u_min_V","u_cutoff_V","u_max_V","i_train_max_A","p_train_max_W","p_allow_W","reference_node_id").contains(key))throw bad(r.location+": unknown grid parameter "+key);
+            String key=r.text("Parameter");if(!Set.of("u_nominal_V","u_min_V","u_cutoff_V","u_max_V","i_train_max_A","p_train_max_W","p_max_W","p_min_W","p_allow_W","reference_node_id").contains(key))throw bad(r.location+": unknown grid parameter "+key);
             if(parameters.putIfAbsent(key,r.value("Value"))!=null)throw bad(r.location+": duplicate parameter "+key);
         }
         Map<String,Object> objects=new LinkedHashMap<>();Map<String,Map<String,Object>> metadata=new LinkedHashMap<>();
