@@ -15,7 +15,6 @@ import org.supply.solver.build.CalculationNetworkBuilder;
 import org.supply.solver.build.ElectricalRouteCheck;
 import org.supply.solver.build.ElectricalTopologyGraph;
 import org.supply.solver.build.TrainNodeInserter;
-import org.supply.solver.build.TrainPositionFactory;
 import org.supply.solver.model.CalculationNetwork;
 import org.supply.solver.model.CalculationTrainPosition;
 import org.supply.track.DefaultTrackTransformService;
@@ -34,6 +33,17 @@ import java.util.stream.Stream;
 public final class DcCheck {
     private DcCheck() { }
 
+    public enum Mode { ALL, TRAFFIC_ONLY, GRID_ONLY;
+        static Mode parse(String value) {
+            return switch (value.toLowerCase(Locale.ROOT)) {
+                case "all" -> ALL;
+                case "traffic-only" -> TRAFFIC_ONLY;
+                case "grid-only" -> GRID_ONLY;
+                default -> throw new IllegalArgumentException("Unknown check mode: " + value);
+            };
+        }
+    }
+
     public record CheckResult(List<String> errors, List<String> warnings,
                               String report, Path reportPath) {
         public boolean valid() { return errors.isEmpty(); }
@@ -41,15 +51,21 @@ public final class DcCheck {
 
     public static void main(String[] args) throws Exception {
         if (Arrays.asList(args).contains("--help")) {
-            System.out.println("DcCheck [--check] <study.conf> [--route <routeId>]");
+            System.out.println("DcCheck [--check] [--traffic-only | --grid-only] <study.conf> [--route <routeId>]");
             return;
         }
         String conf = null;
         String routeId = null;
+        Mode selectedMode = null;
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             if ("--check".equals(arg)) {
                 continue;
+            } else if ("--traffic-only".equals(arg) || "--grid-only".equals(arg)) {
+                Mode next = Mode.parse(arg.substring(2));
+                if (selectedMode != null && selectedMode != next)
+                    throw new IllegalArgumentException("--traffic-only and --grid-only are mutually exclusive");
+                selectedMode = next;
             } else if ("--route".equals(arg)) {
                 if (++i == args.length || args[i].isBlank()) {
                     throw new IllegalArgumentException("--route requires a route ID");
@@ -64,7 +80,8 @@ public final class DcCheck {
         if (conf == null) {
             throw new IllegalArgumentException("Usage: DcCheck <study.conf> [--route <routeId>]");
         }
-        CheckResult result = run(DcStudyContextLoader.load(conf), routeId);
+        DcStudyContext context = DcStudyContextLoader.load(conf);
+        CheckResult result = selectedMode == null ? run(context, routeId) : run(context, routeId, selectedMode);
         System.out.print(InputCheckDiagnostics.consoleSummary(result.report(), result.errors(), result.warnings()));
         System.out.println("Check report: " + result.reportPath());
         if (!result.valid()) {
@@ -117,11 +134,20 @@ public final class DcCheck {
 
     /** selectedRouteId filters only topology output; all routes and traffic are checked. */
     public static CheckResult run(DcStudyContext context, String selectedRouteId) throws Exception {
+        Mode mode = context.scenario().hasPath("check.mode")
+                ? Mode.parse(context.scenario().getString("check.mode")) : Mode.ALL;
+        return run(context, selectedRouteId, mode);
+    }
+
+    public static CheckResult run(DcStudyContext context, String selectedRouteId, Mode mode) throws Exception {
+        Objects.requireNonNull(mode, "mode");
+        boolean checkGrid = mode != Mode.TRAFFIC_ONLY;
+        boolean checkTraffic = mode != Mode.GRID_ONLY;
         List<String> errors = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         StringBuilder detail = new StringBuilder();
         // Validate original definitions: split calculation branches may legitimately share sourceId.
-        if (context.dcsim().hasPath("grid.lines")) {
+        if (checkGrid && context.dcsim().hasPath("grid.lines")) {
             Set<String> lineIds = new HashSet<>();
             stage("Unique input line IDs", errors, detail, () -> {
                 Set<String> duplicates = new LinkedHashSet<>();
@@ -136,32 +162,34 @@ public final class DcCheck {
             });
         }
 
-        GridModel grid = stage("Grid and installation input", errors, detail,
-                () -> new GridModelLoader().load(context.dcsim()));
+        GridModel grid = checkGrid ? stage("Grid and installation input", errors, detail,
+                () -> new GridModelLoader().load(context.dcsim())) : null;
         LoadedTrackModel track = stage("Track input", errors, detail,
                 () -> new TrackConfigLoader().load(context.dcsim(), context.confFile()));
-        SystemParameters parameters = stage("System parameters", errors, detail,
-                () -> new SystemParametersFactory().build(context.dcsim()));
-        List<Route> routes = stage("Route definitions", errors, detail,
-                () -> new RouteFactory().build(context.dcsim().getConfig("traffic")));
+        SystemParameters parameters = checkGrid ? stage("System parameters", errors, detail,
+                () -> new SystemParametersFactory().build(context.dcsim())) : null;
+        List<Route> routes = !checkGrid ? null : stage("Route definitions", errors, detail,
+                () -> mode == Mode.GRID_ONLY && !context.dcsim().hasPath("traffic.routes")
+                        ? List.of() : new RouteFactory().build(context.dcsim().getConfig("traffic")));
 
-        TrainCurrentLimitFactory.Limits currentLimits = parameters == null ? null
+        TrainCurrentLimitFactory.Limits currentLimits = !checkTraffic || parameters == null ? null
                 : stage("Train current limits", errors, detail,
                 () -> new TrainCurrentLimitFactory().buildForStudy(context.dcsim(), parameters.iMaxA()));
 
         TrackTransformService transform = track == null ? null : new DefaultTrackTransformService(track);
         CalculationNetwork network = null;
-        if (grid != null && transform != null) {
+        if (checkGrid && grid != null && transform != null) {
             network = stage("Calculation network (no solve)", errors, detail,
                     () -> new CalculationNetworkBuilder(transform).buildBase(grid));
         } else {
-            detail.append("SKIP Calculation network: grid or track input failed\n");
+            detail.append(checkGrid ? "SKIP Calculation network: grid or track input failed\n"
+                    : "SKIP Electrical checks: traffic-only mode\n");
         }
         if (track != null) {
             List<org.supply.track.TrackRouteDiagram.ObjectPoint> objects = new ArrayList<>();
             if (network != null) {
                 objects.addAll(supplyPoints(grid, network));
-            } else {
+            } else if (checkGrid) {
                 warnings.add("Track band diagrams omit substations: calculation network unavailable");
             }
             try {
@@ -197,66 +225,75 @@ public final class DcCheck {
                 warnings.add("Topology graph export failed: " + failure.getMessage());
             }
         } else {
-            detail.append("SKIP Electrical route topology: network or routes unavailable\n");
+            if (checkGrid) detail.append("SKIP Electrical route topology: network or routes unavailable\n");
         }
         if (network != null && parameters != null && network.nodes().stream()
                 .noneMatch(node -> Objects.equals(node.id(), parameters.referenceNodeId()))) {
             errors.add("Unknown system reference node: " + parameters.referenceNodeId());
         }
 
-        Path temporary = Files.createTempDirectory("dc-input-check-");
-        try {
-            Path runCsv = stage("RunExcel traffic export and leg timing", errors, detail, () -> {
-                new RunCsvWriter().write(context.dcsim(), context.confFile(), temporary);
-                return temporary.resolve("run.csv");
-            });
-            if (runCsv != null) {
-                List<RunSample> samples = stage("Generated traffic CSV", errors, detail,
-                        () -> new RunSampleLoader().load(runCsv));
-                if (samples != null) {
-                    if (samples.isEmpty()) {
-                        warnings.add("No train samples in the simulation window; train placement was not checked");
-                    } else if (network != null && parameters != null && routes != null && currentLimits != null) {
-                        checkPlacements(samples, network, transform, parameters, routes, currentLimits,
-                                errors, detail);
-                    } else {
-                        detail.append("SKIP Train placement: network, routes or parameters unavailable\n");
-                    }
-                    if (track != null) {
-                        stage("Planned graphical timetable", errors, detail, () -> {
-                            NetworkInputCsvWriter inputWriter =
-                                    new NetworkInputCsvWriter();
-                            inputWriter.writeTrackStations(
-                                    track, temporary.resolve("track_stations.csv")
-                            );
-                            inputWriter.writeTrackSegments(
-                                    track, temporary.resolve("track_segments.csv")
-                            );
-                            DcReporter.writePlannedGraphicalTimetable(
-                                    context,
-                                    temporary,
-                                    samples,
-                                    transform,
-                                    context.exportDirectory().getParent()
-                                            .resolve("checks")
-                            );
-                            return Boolean.TRUE;
-                        });
-                    } else {
-                        detail.append("SKIP Planned graphical timetable: track input failed\n");
+        if (checkTraffic) {
+            Path temporary = Files.createTempDirectory("dc-input-check-");
+            try {
+                Path runCsv = stage("RunExcel traffic export and leg timing", errors, detail, () -> {
+                    new RunCsvWriter().write(context.dcsim(), context.confFile(), temporary);
+                    return temporary.resolve("run.csv");
+                });
+                if (runCsv != null) {
+                    List<RunSample> samples = stage("Generated traffic CSV", errors, detail,
+                            () -> new RunSampleLoader().load(runCsv));
+                    if (samples != null) {
+                        if (samples.isEmpty()) {
+                            warnings.add("No train samples in the simulation window; train placement was not checked");
+                        } else if (mode == Mode.TRAFFIC_ONLY) {
+                            TrafficInputCheck.inspect(samples, transform, errors, detail);
+                        } else if (network != null && parameters != null && routes != null && currentLimits != null) {
+                            checkPlacements(samples, network, transform, parameters, routes, currentLimits,
+                                    errors, detail);
+                        } else {
+                            TrafficInputCheck.inspect(samples, transform, errors, detail);
+                            detail.append("SKIP Train placement: network, routes or parameters unavailable\n");
+                        }
+                        if (track != null) {
+                            stage("Planned graphical timetable", errors, detail, () -> {
+                                NetworkInputCsvWriter inputWriter =
+                                        new NetworkInputCsvWriter();
+                                inputWriter.writeTrackStations(
+                                        track, temporary.resolve("track_stations.csv")
+                                );
+                                inputWriter.writeTrackSegments(
+                                        track, temporary.resolve("track_segments.csv")
+                                );
+                                DcReporter.writePlannedGraphicalTimetable(
+                                        mode == Mode.TRAFFIC_ONLY ? withoutGrid(context) : context,
+                                        temporary,
+                                        samples,
+                                        transform,
+                                        context.exportDirectory().getParent()
+                                                .resolve("checks")
+                                );
+                                return Boolean.TRUE;
+                            });
+                        } else {
+                            detail.append("SKIP Planned graphical timetable: track input failed\n");
+                        }
                     }
                 }
+            } finally {
+                try {
+                    deleteTemporary(temporary);
+                } catch (IOException failure) {
+                    warnings.add("Could not remove temporary check directory " + temporary
+                            + ": " + failure.getMessage());
+                }
             }
-        } finally {
-            try {
-                deleteTemporary(temporary);
-            } catch (IOException failure) {
-                warnings.add("Could not remove temporary check directory " + temporary
-                        + ": " + failure.getMessage());
-            }
+
+        } else {
+            detail.append("SKIP Traffic export, train placement and planned graphical timetable: grid-only mode\n");
         }
 
         StringBuilder report = new StringBuilder("DC INPUT CHECK\n");
+        report.append("Mode: ").append(mode).append('\n');
         report.append("Study: ").append(context.studyId()).append('\n');
         report.append("Configuration: ").append(context.confFile()).append('\n');
         report.append("Status: ").append(errors.isEmpty() ? "PASS" : "FAIL")
@@ -265,14 +302,23 @@ public final class DcCheck {
         for (String error : errors) { report.append("ERROR ").append(error).append('\n'); }
         for (String warning : warnings) { report.append("WARNING ").append(warning).append('\n'); }
         report.append("\n").append(detail);
-        report.append("\nScope: input parsing, existing loader validation, route adjacency and exported train placement.\n")
+        report.append("\nScope: ").append(switch (mode) {
+                    case ALL -> "input parsing, existing loader validation, route adjacency and exported train placement.";
+                    case TRAFFIC_ONLY -> "traffic export, leg timing and positioning against track data; no electrical checks.";
+                    case GRID_ONLY -> "grid input, system parameters, network topology and configured electrical routes; no timetable checks.";
+                }).append("\n")
                 .append("No timestep was solved. PASS does not guarantee convergence or power availability.\n")
-                .append("Each input loader reports its first failure; later dependent checks may be skipped.\n")
-                .append("Routes are checked for electrical adjacency, not a unique directed traversal.\n");
+                .append("Each input loader reports its first failure; later dependent checks may be skipped.\n");
+        if (checkGrid) report.append("Routes are checked for electrical adjacency, not a unique directed traversal.\n");
 
         Path checkDirectory = context.exportDirectory().getParent().resolve("checks");
         Files.createDirectories(checkDirectory);
-        Path reportPath = checkDirectory.resolve(context.studyId() + "_input_check.txt");
+        String suffix = switch (mode) {
+            case ALL -> "_input_check.txt";
+            case TRAFFIC_ONLY -> "_traffic_input_check.txt";
+            case GRID_ONLY -> "_grid_input_check.txt";
+        };
+        Path reportPath = checkDirectory.resolve(context.studyId() + suffix);
         Files.writeString(reportPath, report, StandardCharsets.UTF_8);
         return new CheckResult(List.copyOf(errors), List.copyOf(warnings),
                 report.toString(), reportPath);
@@ -281,53 +327,37 @@ public final class DcCheck {
     private static void checkPlacements(List<RunSample> samples, CalculationNetwork network,
                                         TrackTransformService transform, SystemParameters parameters,
                                         List<Route> routes, TrainCurrentLimitFactory.Limits currentLimits, List<String> errors, StringBuilder detail) {
-        TrainPositionFactory positions = new TrainPositionFactory(transform);
         TrainNodeInserter inserter = new TrainNodeInserter(parameters, routes, currentLimits.maxima(), currentLimits.curves());
         Set<String> knownRoutes = new HashSet<>();
-        for (Route route : routes) { knownRoutes.add(route.id()); }
+        for (Route route : routes) knownRoutes.add(route.id());
         int errorsBeforePlacement = errors.size();
         Set<PlacementKey> checked = new HashSet<>();
-        Map<Double, Set<String>> trainIdsByTime = new HashMap<>();
-        for (RunSample sample : samples) {
-            if (!Double.isFinite(sample.timeS())) {
-                errors.add("Traffic contains non-finite time_s: " + sample.timeS());
-                continue;
+        TrafficInputCheck.inspect(samples, transform, errors, detail, located -> {
+            RunSample sample = located.sample();
+            CalculationTrainPosition train = located.train();
+            if (!routes.isEmpty() && !knownRoutes.contains(train.routeId())) {
+                errors.add("Train " + train.trainId() + ": unknown route " + train.routeId());
+                return;
             }
-            List<CalculationTrainPosition> generated;
+            PlacementKey key = new PlacementKey(train.routeId(), train.sectionId(), train.trackId(), train.positionM());
+            if (!checked.add(key)) return;
             try {
-                generated = positions.fromRunSamples(List.of(sample));
+                inserter.insertTrainNodes(network, List.of(train));
             } catch (Exception failure) {
-                errors.add("Traffic at time_s=" + sample.timeS() + ": " + message(failure));
-                continue;
+                errors.add(InputCheckDiagnostics.placementFailure(sample.timeS(), train, failure));
             }
-            for (CalculationTrainPosition train : generated) {
-                Set<String> trainIds = trainIdsByTime.computeIfAbsent(
-                        sample.timeS(), ignored -> new HashSet<>());
-                if (!trainIds.add(train.trainId())) {
-                    errors.add("Duplicate train " + train.trainId() + " at time_s=" + sample.timeS());
-                }
-                if (!Double.isFinite(train.positionM()) || !Double.isFinite(train.pReqW().asDouble())) {
-                    errors.add("Non-finite position or requested power for train " + train.trainId()
-                            + " at time_s=" + sample.timeS());
-                    continue;
-                }
-                PlacementKey key = new PlacementKey(train.routeId(), train.sectionId(),
-                        train.trackId(), train.positionM());
-                if (!checked.add(key)) { continue; }
-                if (!routes.isEmpty() && !knownRoutes.contains(train.routeId())) {
-                    errors.add("Train " + train.trainId() + ": unknown route " + train.routeId());
-                    continue;
-                }
-                try {
-                    inserter.insertTrainNodes(network, List.of(train));
-                } catch (Exception failure) {
-                    errors.add(InputCheckDiagnostics.placementFailure(sample.timeS(), train, failure));
-                }
-            }
-        }
+        });
         detail.append(errors.size() == errorsBeforePlacement ? "PASS Train placement\n" : "FAIL Train placement\n");
-        detail.append("Traffic: ").append(samples.size()).append(" samples; ")
-                .append(checked.size()).append(" distinct route/track/position combinations checked\n");
+        detail.append("Electrical placement: ").append(checked.size())
+                .append(" distinct route/track/position combinations checked\n");
+    }
+
+    /** In traffic-only mode even a supplied grid must not influence the GT. */
+    private static DcStudyContext withoutGrid(DcStudyContext context) {
+        return new DcStudyContext(context.confFile(), context.workingDirectory(),
+                context.scenario().withoutPath("dcsim.grid"), context.dcsim().withoutPath("grid"),
+                context.studyId(), context.studyName(), context.studyDescription(),
+                context.exportDirectory(), context.resultDirectory());
     }
 
     private record PlacementKey(String routeId, String sectionId, String trackId, double positionM) { }
