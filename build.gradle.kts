@@ -421,6 +421,58 @@ tasks.register<JavaExec>("gridPreprocess") {
     jvmArgs("-Dfile.encoding=UTF-8")
 }
 
+
+tasks.register<JavaExec>("trafficPreprocess") {
+
+    group = "application"
+
+    description = "Generate traffic templates from Excel and BA files"
+
+    mainClass.set("org.supply.app.TrafficPreprocessor")
+
+    classpath = sourceSets.main.get().runtimeClasspath
+
+    workingDir(studyWorkingDir.get())
+
+    doFirst {
+
+        val input = providers.gradleProperty("input").orNull
+            ?: throw GradleException(
+                "trafficPreprocess requires -Pinput=<traffic_input.xlsx>"
+            )
+
+        val trafficConf = providers.gradleProperty("trafficConf").orNull
+            ?: throw GradleException(
+                "trafficPreprocess requires -PtrafficConf=<traffic.conf>"
+            )
+
+        val output = providers.gradleProperty("output").orNull
+            ?: throw GradleException(
+                "trafficPreprocess requires -Poutput=<traffic_generated.conf>"
+            )
+
+        args(input, trafficConf, output)
+
+        when (providers.gradleProperty("mode").orNull ?: "CHAINED") {
+
+            "CHAINED" -> Unit
+
+            "SPLIT" -> args("--split")
+
+            else -> throw GradleException(
+                "trafficPreprocess mode must be CHAINED or SPLIT"
+            )
+        }
+
+        if (providers.gradleProperty("overwrite").orNull == "true") {
+            args("--overwrite")
+        }
+    }
+
+    jvmArgs("-Dfile.encoding=UTF-8")
+}
+
+
 // Standalone trackdata validation; no study configuration or grid is loaded.
 tasks.register<JavaExec>("trackdataCheck") {
     group = "verification"
