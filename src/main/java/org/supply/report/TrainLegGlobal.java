@@ -38,7 +38,7 @@ public final class TrainLegGlobal {
             throw new IllegalArgumentException(
                     "Usage: TrainLegGlobal <global.xlsx> <longtable.csv> <output.xlsx>"
                             + " <calcType> [sampleInterval_s; default 1] [--study-conf <path>]"
-                            + " [--profile-prefix <prefix>]");
+                            + " [--profile-prefix <prefix>] [--verbose true|false]");
         }
         int index = 4;
         double sampleInterval = 1.0;
@@ -47,6 +47,7 @@ public final class TrainLegGlobal {
         }
         Path studyConf = null;
         String profilePrefix = null;
+        Boolean verbose = null;
         while (index < args.length) {
             String option = args[index++];
             if (index >= args.length) {
@@ -64,6 +65,12 @@ public final class TrainLegGlobal {
                     }
                     profilePrefix = value.strip();
                 }
+                case "--verbose" -> {
+                    if (verbose != null || !("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
+                        throw new IllegalArgumentException("Supply --verbose once with true or false");
+                    }
+                    verbose = Boolean.parseBoolean(value);
+                }
                 default -> throw new IllegalArgumentException("Unknown option: " + option);
             }
         }
@@ -77,7 +84,7 @@ public final class TrainLegGlobal {
             var input = new RunCsvInputFactory().build(config, conf);
             plan = TrainGlobal.collectLegs(input, new HashSet<>(input.trainIds()));
         }
-        write(Path.of(args[0]), Path.of(args[1]), Path.of(args[2]), args[3], sampleInterval, plan, profilePrefix);
+        write(Path.of(args[0]), Path.of(args[1]), Path.of(args[2]), args[3], sampleInterval, plan, profilePrefix, Boolean.TRUE.equals(verbose));
     }
 
     public static void write(Path source, Path longtable, Path output, String calcType,
@@ -88,6 +95,12 @@ public final class TrainLegGlobal {
     static void write(Path source, Path longtable, Path output, String calcType,
                       double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan, String profilePrefix)
             throws IOException {
+        write(source, longtable, output, calcType, sampleInterval, plan, profilePrefix, false);
+    }
+
+    private static void write(Path source, Path longtable, Path output, String calcType,
+                              double sampleInterval, Map<String, List<TrainGlobal.Leg>> plan,
+                              String profilePrefix, boolean verbose) throws IOException {
         if (!Double.isFinite(sampleInterval) || sampleInterval <= 0 || calcType.isBlank()) {
             throw new IllegalArgumentException("Supply a calculation type and positive sample interval");
         }
@@ -111,7 +124,7 @@ public final class TrainLegGlobal {
             Sheet sourceSheet = summaries(original);
             if (prior != null) verifySource(sourceSheet, summaries(prior), prior.getSheet(BA_SHEET));
             Sheet sheet = buildSummary(result, sourceSheet, prior);
-            int updated = update(sheet, calcType, passages, plan, ticks, sampleInterval, profilePrefix);
+            int updated = update(sheet, calcType, passages, plan, ticks, sampleInterval, profilePrefix, verbose);
             if (updated == 0) throw new IllegalArgumentException(
                     "No complete matching legs for " + calcType
                             + "; INPUT p_req_W and RESULT p_W with full running coverage are required");
@@ -341,7 +354,7 @@ public final class TrainLegGlobal {
 
     private static int update(Sheet sheet, String calcType, List<Passage> passages,
                               Map<String, List<TrainGlobal.Leg>> plan,
-                              Map<String, NavigableMap<Double, Tick>> ticks, double interval, String profilePrefix) {
+                              Map<String, NavigableMap<Double, Tick>> ticks, double interval, String profilePrefix, boolean verbose) {
         Row header = header(sheet);
         int calc = column(header, "calc type");
         int train = column(header, "train");
@@ -364,8 +377,9 @@ public final class TrainLegGlobal {
             double startM = number(row, start);
             double endM = number(row, end);
             double durationS = number(row, duration);
+            MatchDiagnostics diagnostics = new MatchDiagnostics();
             Optional<Passage> match = plan != null
-                    ? plannedPassage(plan, ticks, pattern, value(row, from), value(row, to), calcType, interval, profilePrefix)
+                    ? plannedPassage(plan, ticks, pattern, value(row, from), value(row, to), calcType, interval, profilePrefix, diagnostics)
                     : passages.stream()
                     .filter(p -> p.matches(pattern, startM, endM, durationS))
                     .min(Comparator.comparing(Passage::endsBeforeStop)
@@ -376,6 +390,11 @@ public final class TrainLegGlobal {
                 for (String name : ENERGY_COLUMNS) row.getCell(column(header, name)).setBlank();
                 System.err.printf("No complete match for row %d (%s %s to %s)%n",
                         row.getRowNum() + 1, pattern, value(row, from), value(row, to));
+                if (plan != null) {
+                    diagnostics.printReason();
+                    if (verbose) diagnostics.print();
+                    else System.err.println("Use --verbose true for detailed matching diagnostics.");
+                }
                 continue;
             }
             Passage p = match.get();
@@ -443,25 +462,40 @@ public final class TrainLegGlobal {
 
     private static Optional<Passage> plannedPassage(
             Map<String, List<TrainGlobal.Leg>> plan, Map<String, NavigableMap<Double, Tick>> ticks,
-            String sourceTrain, String from, String to, String calcType, double interval, String profilePrefix) {
+            String sourceTrain, String from, String to, String calcType, double interval,
+            String profilePrefix, MatchDiagnostics diagnostics) {
         Passage best = null;
         TrainGlobal.Profile matchedProfile = null;
-        String prefix = (profilePrefix == null ? sourceTrain : profilePrefix) + "_";
+        String prefix = profilePrefix == null ? sourceTrain + "_" : profilePrefix;
+        diagnostics.requiredPrefix = prefix;
         for (var entry : plan.entrySet()) {
             for (TrainGlobal.Leg leg : entry.getValue()) {
                 TrainGlobal.Profile profile = leg.profile();
                 String filename = profile.file().getFileName().toString();
-                if (!filename.regionMatches(true, 0, prefix, 0, prefix.length())
-                        || !leg.from().strip().equalsIgnoreCase(from.strip())
-                        || !leg.to().strip().equalsIgnoreCase(to.strip())
-                        || !matchesSheet(calcType.strip(), profile.sheet())) {
+                diagnostics.examined++;
+                if (!filename.regionMatches(true, 0, prefix, 0, prefix.length())) {
+                    diagnostics.rejectedFilenames.add(filename);
+                    diagnostics.reject("PREFIX_MISMATCH");
                     continue;
                 }
+                if (!leg.from().strip().equalsIgnoreCase(from.strip())) {
+                    diagnostics.reject("FROM_MISMATCH");
+                    continue;
+                }
+                if (!leg.to().strip().equalsIgnoreCase(to.strip())) {
+                    diagnostics.reject("TO_MISMATCH");
+                    continue;
+                }
+                if (!matchesSheet(calcType.strip(), profile.sheet())) {
+                    diagnostics.reject("SHEET_MISMATCH");
+                    continue;
+                }
+                diagnostics.profileMatches++;
                 if (matchedProfile != null && !matchedProfile.equals(profile)) {
                     throw new IllegalArgumentException("Ambiguous profiles for " + sourceTrain + " " + from + " to " + to);
                 }
                 matchedProfile = profile;
-                Passage candidate = integrateLeg(entry.getKey(), leg, ticks.get(entry.getKey()), interval);
+                Passage candidate = integrateLeg(entry.getKey(), leg, ticks.get(entry.getKey()), interval, diagnostics);
                 if (candidate != null) {
                     Double dwellStart = null;
                     for (TrainGlobal.Leg previous : entry.getValue()) {
@@ -490,26 +524,64 @@ public final class TrainLegGlobal {
                 || ("Follow".equalsIgnoreCase(calcType) && "followCalc_".equalsIgnoreCase(sheet));
     }
 
-    static Passage integrateLeg(String train, TrainGlobal.Leg leg,
-                                NavigableMap<Double, Tick> samples, double interval) {
-        if (samples == null || samples.floorKey(leg.startS()) == null
-                || samples.lastKey() < leg.endS() - TrainGlobal.ARRIVAL_TIME_TOLERANCE_S) {
+    private static final class MatchDiagnostics {
+        String requiredPrefix;
+        final Set<String> rejectedFilenames = new TreeSet<>();
+        int examined;
+        int profileMatches;
+        final Map<String, Integer> rejected = new LinkedHashMap<>();
+
+        Passage reject(String reason) {
+            rejected.merge(reason, 1, Integer::sum);
             return null;
         }
+
+        void printReason() {
+            if (examined > 0 && rejected.getOrDefault("PREFIX_MISMATCH", 0) == examined) {
+                System.err.println("Reason: No BA profile matches the required filename prefix.");
+                System.err.println("Required prefix: " + requiredPrefix);
+                System.err.println("Available BA filenames (up to 10): "
+                        + rejectedFilenames.stream().limit(10).toList());
+                System.err.println("Check --profile-prefix (include the underscore explicitly if required).");
+            }
+        }
+
+        void print() {
+            System.err.println("LEG MATCH DIAGNOSTICS (first rejection per planned leg)");
+            System.err.println("PLANNED_LEGS=" + examined);
+            System.err.println("PROFILE_MATCHES=" + profileMatches);
+            rejected.forEach((reason, count) -> System.err.println(reason + "=" + count));
+            System.err.println("COMPLETE_MATCHES=0");
+        }
+    }
+
+    static Passage integrateLeg(String train, TrainGlobal.Leg leg,
+                                NavigableMap<Double, Tick> samples, double interval) {
+        return integrateLeg(train, leg, samples, interval, new MatchDiagnostics());
+    }
+
+    private static Passage integrateLeg(String train, TrainGlobal.Leg leg,
+                                NavigableMap<Double, Tick> samples, double interval,
+                                MatchDiagnostics diagnostics) {
+        if (samples == null || samples.isEmpty()) return diagnostics.reject("NO_SAMPLES");
+        if (samples.floorKey(leg.startS()) == null) return diagnostics.reject("START_NOT_COVERED");
+        if (samples.lastKey() < leg.endS() - TrainGlobal.ARRIVAL_TIME_TOLERANCE_S)
+            return diagnostics.reject("END_NOT_COVERED");
         Double endSample = samples.ceilingKey(leg.endS());
         double availableEnd = endSample != null ? endSample : samples.lastKey();
         double end = Math.min(leg.endS(), availableEnd);
-        if (end <= leg.startS()) return null;
+        if (end <= leg.startS()) return diagnostics.reject("INVALID_TIME_BOUNDS");
 
         double previous = samples.floorKey(leg.startS());
         double actualConsumed = 0, actualRegenerated = 0, requestedConsumed = 0, requestedRegenerated = 0;
         for (var entry : samples.subMap(previous, false, availableEnd, true).entrySet()) {
             double time = entry.getKey();
             Tick tick = entry.getValue();
-            if (Math.abs(time - previous - interval) > Math.max(1e-8, interval * 1e-6)
-                    || tick.actualW == null || tick.requestedW == null || !leg.route().equalsIgnoreCase(tick.route)) {
-                return null;
-            }
+            if (Math.abs(time - previous - interval) > Math.max(1e-8, interval * 1e-6))
+                return diagnostics.reject("SAMPLE_INTERVAL_MISMATCH");
+            if (tick.actualW == null) return diagnostics.reject("MISSING_ACTUAL_POWER");
+            if (tick.requestedW == null) return diagnostics.reject("MISSING_REQUESTED_POWER");
+            if (!leg.route().equalsIgnoreCase(tick.route)) return diagnostics.reject("ROUTE_MISMATCH");
             double dt = Math.min(time, end) - Math.max(previous, leg.startS());
             actualConsumed += Math.max(tick.actualW, 0) * dt;
             actualRegenerated += Math.min(tick.actualW, 0) * dt;
