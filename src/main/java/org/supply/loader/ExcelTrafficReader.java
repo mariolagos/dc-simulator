@@ -74,6 +74,7 @@ public final class ExcelTrafficReader {
 
             Map<String, Run> runs =
                     readRuns(workbook, evaluator, legSettings);
+            runs.putAll(readTrips(workbook, evaluator, runs));
 
             Map<String, Template> templates =
                     readTemplates(workbook, evaluator, runs);
@@ -242,6 +243,47 @@ public final class ExcelTrafficReader {
         );
 
         return result;
+    }
+
+    private Map<String, Run> readTrips(
+            Workbook workbook,
+            FormulaEvaluator evaluator,
+            Map<String, Run> runs
+    ) {
+        if (workbook.getSheet("trips") == null) {
+            return Collections.emptyMap();
+        }
+
+        Map<String, TreeMap<Integer, Run>> grouped = new LinkedHashMap<>();
+
+        for (ExcelRow row : rows(
+                workbook, evaluator, "trips",
+                "id", "sequence", "runId")) {
+            String id = row.required("id");
+            if (runs.containsKey(id)) {
+                throw row.error("Trip ID is already defined in runs: " + id);
+            }
+
+            String runId = row.required("runId");
+            Run run = runs.get(runId);
+            if (run == null) {
+                throw row.error("Unknown runId in trip " + id + ": " + runId);
+            }
+
+            TreeMap<Integer, Run> entries =
+                    grouped.computeIfAbsent(id, key -> new TreeMap<>());
+            putUnique(entries, row.sequence(), run, row);
+        }
+
+        Map<String, Run> trips = new LinkedHashMap<>();
+        grouped.forEach((id, entries) -> {
+            List<String> legIds = new ArrayList<>();
+            for (Run run : ordered("Trip " + id, entries)) {
+                legIds.addAll(run.legIds());
+            }
+            trips.put(id, new Run(id, List.copyOf(legIds)));
+        });
+        return trips;
     }
 
     // ---------------------------------------------------------

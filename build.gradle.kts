@@ -316,6 +316,8 @@ tasks.register("dcCheckGt") {
             )
             project.exec {
                 workingDir(splotDirectory)
+                environment("SPLOT_TIMETABLE_ROTATION_COLORS", "true")
+                if (manifest.isFile) environment("SPLOT_TIMETABLE_MANIFEST", manifest.absolutePath)
                 if (windows) commandLine(listOf("cmd", "/c") + splotArguments)
                 else commandLine(splotArguments)
             }

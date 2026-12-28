@@ -264,6 +264,10 @@ public final class DcCheck {
                                 inputWriter.writeTrackSegments(
                                         track, temporary.resolve("track_segments.csv")
                                 );
+                                TimetableRotationWriter.write(
+                                        context.dcsim(),
+                                        context.exportDirectory().getParent().resolve("checks")
+                                );
                                 DcReporter.writePlannedGraphicalTimetable(
                                         mode == Mode.TRAFFIC_ONLY ? withoutGrid(context) : context,
                                         temporary,

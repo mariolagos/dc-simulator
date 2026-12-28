@@ -37,8 +37,9 @@ public final class TrafficConfigWriter {
 
                     for (var run : template.runs()) {
 
-                        String id = template.id()
-                                + "-r" + (++sequence);
+                        String id = template.runs().size() == 1
+                                ? template.id()
+                                : template.id() + "-r" + (++sequence);
 
                         result.put(
                                 id,

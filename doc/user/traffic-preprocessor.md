@@ -75,6 +75,10 @@ The generated configuration uses the existing `dcsim.traffic.templates` structur
 Run the preprocessor from the DC simulator project directory:
 
 ```bat
+set "studyId=<studyId>"
+set "scenarioId=<scenariId>"
+set "sourceStudyId=<sourceStudyId>"
+set "splotProjectDir=C:/pvcs_worktrees/itsolutions-splot/allProjects"
 gradlew.bat trafficPreprocess --console=plain ^
   -Pinput="%confDir%/WE_traffic_input.xlsx" ^
   -PtrafficConf="%confDir%/WE_traffic.conf" ^
@@ -107,7 +111,7 @@ The WE verification scenario contains:
 
 Both output modes have been generated successfully.
 
-The SPLIT configuration has passed traffic-only input validation with zero errors and zero warnings. Graphical timetables have been generated for both WE and NW–SE base routes.
+The SPLIT configuration has passed traffic-only input validation with zero errors and zero warnings. Graphical timetables have been generated for both WE and NWï¿½SE base routes.
 
 ## Current limitations
 
